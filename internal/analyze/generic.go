@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -30,28 +31,62 @@ func newGenericAnalysis(path, lang string, src []byte) Analysis {
 }
 
 // analyzeGeneric is the entry point for every non-Go language handled by the
-// token/indentation analyzer.
+// token/indentation analyzer. Calls resolve only within this one file.
 func analyzeGeneric(path, lang string, src []byte) (Analysis, error) {
+	return analyzeGenericIn(nil, path, lang, src)
+}
+
+// analyzeGenericIn analyzes one file whose calls may resolve to any function
+// of proj (nil: this file only). The file is parsed afresh, so the project's
+// shared parse of the same path is never written to.
+func analyzeGenericIn(proj *genProject, path, lang string, src []byte) (Analysis, error) {
 	lang = strings.ToLower(strings.TrimSpace(lang))
 	a := newGenericAnalysis(path, lang, src)
-	switch lang {
-	case "python":
-		parsePython(&a, src)
-	case "javascript", "javascriptreact", "typescript", "typescriptreact":
-		fam := famJS
-		parseBraceLanguage(&a, src, fam, "JavaScript/TypeScript analysis is token-based; JSX, template interpolation and regex literals are handled best-effort.")
-	case "rust":
-		parseBraceLanguage(&a, src, famRust, "Rust analysis is token-based; macro bodies, generics and lifetimes are handled best-effort.")
-	case "c", "cpp":
-		parseBraceLanguage(&a, src, famC, "C/C++ analysis is token-based; preprocessor conditionals and macro expansion are not modeled.")
-	case "java":
-		parseBraceLanguage(&a, src, famJava, "Java analysis is token-based; annotations and generic type parameters are handled best-effort.")
-	default:
+	f, ok := parseGenericFile(path, lang, src)
+	if !ok {
 		a.Notes = append(a.Notes, "unsupported language: "+lang)
 		computeMetrics(&a, nil)
 		return a, nil
 	}
+	sess := newGenSession(f, proj)
+	finishGeneric(&a, f, sess.engine(f))
+	a.Notes = append(a.Notes, f.notes...)
+	if proj != nil && proj.truncated {
+		a.Notes = append(a.Notes, fmt.Sprintf(
+			"Cross-file calls resolve within the first %d %s files of the workspace; calls into the rest count as O(1).",
+			len(proj.files), lang))
+	}
 	return a, nil
+}
+
+// parseGenericFile parses one file into its functions, types and imports. It
+// reports false for a language the generic analyzer does not handle.
+func parseGenericFile(path, lang string, src []byte) (*genFile, bool) {
+	f := &genFile{path: path, lang: lang}
+	switch lang {
+	case "python":
+		parsePython(f, src)
+	case "javascript", "javascriptreact", "typescript", "typescriptreact":
+		parseBraceLanguage(f, src, famJS, "JavaScript/TypeScript analysis is token-based; JSX, template interpolation and regex literals are handled best-effort.")
+	case "rust":
+		parseBraceLanguage(f, src, famRust, "Rust analysis is token-based; macro bodies, generics and lifetimes are handled best-effort.")
+	case "c", "cpp":
+		parseBraceLanguage(f, src, famC, "C/C++ analysis is token-based; preprocessor conditionals and macro expansion are not modeled.")
+	case "java":
+		parseBraceLanguage(f, src, famJava, "Java analysis is token-based; annotations and generic type parameters are handled best-effort.")
+	case "kotlin":
+		parseBraceLanguage(f, src, famJava, "Kotlin analysis is token-based; trailing lambdas, generics and annotations are handled best-effort.")
+	case "csharp":
+		parseBraceLanguage(f, src, famJava, "C# analysis is token-based; LINQ chains, attributes and generic type parameters are handled best-effort.")
+	case "swift":
+		parseBraceLanguage(f, src, famJava, "Swift analysis is token-based; trailing closures, generics and string interpolation are handled best-effort.")
+	case "php":
+		parseBraceLanguage(f, src, famJava, "PHP analysis is token-based; traits, closures and dynamic calls are handled best-effort.")
+	default:
+		return nil, false
+	}
+	f.index()
+	return f, true
 }
 
 // genericFunc stores parser state for one extracted function.
@@ -67,7 +102,7 @@ type genericFunc struct {
 	lineLo    int
 	lineHi    int
 	python    bool
-	calls     []string
+	file      *genFile // the parse this function belongs to
 }
 
 // ---------------- Python ----------------
@@ -81,8 +116,8 @@ type pyClass struct {
 	ti      *TypeInfo
 }
 
-func parsePython(a *Analysis, src []byte) {
-	s := newGenSource(a.Path, a.Language, src, lexPython)
+func parsePython(f *genFile, src []byte) {
+	s := newGenSource(f.path, f.lang, src, lexPython)
 	classes := collectPyClasses(s)
 	funcs := collectPyFunctions(s, classes)
 	types := make([]*TypeInfo, 0, len(classes))
@@ -92,16 +127,17 @@ func parsePython(a *Analysis, src []byte) {
 			types = append(types, c.ti)
 		}
 	}
-	imports := pyImports(s)
-	engine := newGenericBigO(s, famPython, funcs)
-	finishGeneric(a, s, funcs, types, imports, engine)
-	a.Notes = append(a.Notes,
+	f.fam, f.s, f.funcs, f.types, f.imports = famPython, s, funcs, types, pyImports(s)
+	f.notes = append(f.notes,
 		"Python analysis is indentation-based; decorators are excluded from signatures.",
-		"Big-O is a static estimate from loop nesting, comprehension nesting, recursion shapes and known library costs; runtime data can differ.")
+		bigONote)
 	if warn := structuralWarning(s); warn != "" {
-		a.Notes = append(a.Notes, warn)
+		f.notes = append(f.notes, warn)
 	}
 }
+
+// bigONote states what the generic Big-O estimate is composed from.
+const bigONote = "Big-O is a static estimate from loop nesting, recursion shapes, known library costs and the cost of each called function's own definition (in this file or elsewhere in the workspace); runtime data can differ."
 
 func collectPyClasses(s *genSource) []*pyClass {
 	var out []*pyClass
@@ -485,7 +521,7 @@ type braceCtx struct {
 	implTrait  string
 }
 
-func parseBraceLanguage(a *Analysis, src []byte, fam genFamily, note string) {
+func parseBraceLanguage(f *genFile, src []byte, fam genFamily, note string) {
 	style := lexC
 	switch fam {
 	case famJS:
@@ -493,9 +529,15 @@ func parseBraceLanguage(a *Analysis, src []byte, fam genFamily, note string) {
 	case famRust:
 		style = lexRust
 	}
-	s := newGenSource(a.Path, a.Language, src, style)
+	s := newGenSource(f.path, f.lang, src, style)
 	typesCtx, impls := collectBraceTypes(s, fam)
 	funcs := collectBraceFunctions(s, fam, typesCtx, impls)
+	switch f.lang {
+	case "kotlin":
+		funcs = preferKeywordFunctions(funcs, collectKeywordFunctions(s, "fun", true))
+	case "swift":
+		funcs = preferKeywordFunctions(funcs, collectKeywordFunctions(s, "func", false))
+	}
 	for _, c := range typesCtx {
 		if c.ti != nil && c.bodyLo <= c.bodyHi && c.ti.Name != "" {
 			extractTypeMembers(s, fam, c)
@@ -535,13 +577,15 @@ func parseBraceLanguage(a *Analysis, src []byte, fam genFamily, note string) {
 			}
 		}
 	}
-	imports := braceImports(s, fam)
-	engine := newGenericBigO(s, fam, funcs)
-	finishGeneric(a, s, funcs, types, imports, engine)
-	a.Notes = append(a.Notes, note,
-		"Big-O is a static estimate from loop nesting, recursion shapes, known library costs and calls to functions defined in this file; runtime data can differ.")
+	f.fam, f.s, f.funcs, f.types, f.imports = fam, s, funcs, types, braceImports(s, fam)
+	for _, impl := range impls {
+		if impl.implTarget != "" {
+			f.impls = append(f.impls, [2]string{impl.implTarget, impl.implTrait})
+		}
+	}
+	f.notes = append(f.notes, note, bigONote)
 	if warn := structuralWarning(s); warn != "" {
-		a.Notes = append(a.Notes, warn)
+		f.notes = append(f.notes, warn)
 	}
 }
 
@@ -577,7 +621,7 @@ func (s *genSource) headerBefore(idx int) (int, int) {
 		return 0, idx
 	}
 	d := s.depth[idx]
-	paren := 0
+	paren, bracket := 0, 0
 	lo := 0
 	for j := idx - 1; j >= 0; j-- {
 		t := s.toks[j]
@@ -595,8 +639,14 @@ func (s *genSource) headerBefore(idx int) (int, int) {
 			if paren > 0 {
 				paren--
 			}
+		case "]":
+			bracket++ // Rust array types: `-> [f32; 3] {`
+		case "[":
+			if bracket > 0 {
+				bracket--
+			}
 		}
-		if paren == 0 && (t.text == ";" || t.text == "{" || t.text == "}") && s.depthEnd[j] == d {
+		if paren == 0 && bracket == 0 && (t.text == ";" || t.text == "{" || t.text == "}") && s.depthEnd[j] == d {
 			lo = j + 1
 			break
 		}
@@ -1076,6 +1126,140 @@ func collectBraceFunctions(s *genSource, fam genFamily, types, impls []*braceCtx
 	}
 	out = append(out, collectBraceArrowExpressions(s, fam, types, impls)...)
 	out = append(out, collectBracePropertyArrows(s, fam, types, impls, out)...)
+	return out
+}
+
+// preferKeywordFunctions replaces generic-header functions with the ones found
+// by direct keyword scanning, which is reliable for declarations that have no
+// semicolon terminator.
+func preferKeywordFunctions(existing, found []*genericFunc) []*genericFunc {
+	if len(found) == 0 {
+		return existing
+	}
+	// Keep receiver information the generic walker already resolved for
+	// methods; keyword scanning only knows the bare name.
+	for _, f := range found {
+		if f.recv != "" {
+			continue
+		}
+		for _, g := range existing {
+			if g.name == f.name && g.recv != "" && g.fn.StartLine == f.fn.StartLine {
+				f.recv = g.recv
+				f.key = g.recv + "." + f.name
+				f.fn.Receiver = g.recv
+				f.fn.Kind = "method"
+				break
+			}
+		}
+	}
+	names := make(map[string]bool, len(found))
+	for _, f := range found {
+		names[f.name+"\x00"+f.recv] = true
+	}
+	out := existing[:0]
+	for _, f := range existing {
+		if names[f.name+"\x00"+f.recv] {
+			continue
+		}
+		// A brace that sits inside a keyword-declared function is a closure
+		// or lambda, not another declaration.
+		inside := false
+		for _, g := range found {
+			if g.bodyLo <= f.bodyLo && f.bodyHi <= g.bodyHi {
+				inside = true
+				break
+			}
+		}
+		if inside {
+			continue
+		}
+		out = append(out, f)
+	}
+	return append(out, found...)
+}
+
+// collectKeywordFunctions scans `fun`/`func` declarations directly. Kotlin and
+// Swift declarations do not end in semicolons, so the generic header walker
+// can merge a preceding `data class Foo(...)` or expression into the header.
+func collectKeywordFunctions(s *genSource, keyword string, allowExpr bool) []*genericFunc {
+	var out []*genericFunc
+	for i := 0; i < len(s.toks); i++ {
+		if s.toks[i].text != keyword || i+2 >= len(s.toks) || !isIdentText(s.toks[i+1].text) {
+			continue
+		}
+		name := s.toks[i+1].text
+		open := i + 2
+		for open < len(s.toks) && s.toks[open].text != "(" {
+			if s.toks[open].text == "{" || s.toks[open].text == ";" {
+				open = -1
+				break
+			}
+			open++
+		}
+		if open < 0 || open >= len(s.toks) {
+			continue
+		}
+		close := s.match[open]
+		if close < 0 || close+1 >= len(s.toks) {
+			continue
+		}
+		j := close + 1
+		bodyLo, bodyHi, endTok := -1, -1, close
+		for ; j < len(s.toks); j++ {
+			t := s.toks[j]
+			if t.text == "{" {
+				bodyLo, bodyHi = j+1, s.match[j]-1
+				endTok = j
+				if m := s.match[j]; m >= 0 {
+					endTok = m
+				}
+				break
+			}
+			if t.text == "=" && allowExpr {
+				bodyLo, bodyHi = j+1, j
+				depth := s.depth[bodyLo]
+				for bodyHi+1 < len(s.toks) {
+					nxt := bodyHi + 1
+					if s.toks[nxt].line > s.toks[bodyLo].line && s.depth[nxt] <= depth {
+						break
+					}
+					if s.toks[nxt].text == ";" {
+						break
+					}
+					bodyHi = nxt
+				}
+				endTok = bodyHi
+				break
+			}
+			if t.text == ";" || t.line > s.toks[close].line+3 {
+				break
+			}
+		}
+		if bodyLo < 0 || bodyHi < bodyLo || bodyHi >= len(s.toks) {
+			continue
+		}
+		endLine := s.toks[endTok].line
+		endChar := s.toks[endTok].col + len(s.toks[endTok].text)
+		f := &genericFunc{name: name, bodyLo: bodyLo, bodyHi: bodyHi}
+		f.key = name
+		f.fn = Function{
+			Name:       name,
+			Kind:       "function",
+			Signature:  signatureFromSource(s.src, s.toks[i].pos, s.toks[close].pos+1),
+			StartLine:  s.toks[i].line,
+			EndLine:    endLine,
+			StartChar:  s.toks[i].col,
+			EndChar:    endChar,
+			Exported:   true,
+			Complexity: 1,
+		}
+		f.bodyStart = s.toks[bodyLo].pos
+		f.bodyEnd = s.toks[bodyHi].pos + len(s.toks[bodyHi].text)
+		if f.bodyLo <= f.bodyHi {
+			f.fn.Complexity = braceComplexity(s, famJava, f.bodyLo, f.bodyHi)
+		}
+		out = append(out, f)
+	}
 	return out
 }
 
@@ -2726,7 +2910,8 @@ func javaImports(s *genSource) []string {
 
 // ---------------- finalization ----------------
 
-func finishGeneric(a *Analysis, s *genSource, funcs []*genericFunc, types []*TypeInfo, imports []string, engine *genericBigO) {
+func finishGeneric(a *Analysis, file *genFile, engine *genericBigO) {
+	funcs, types := file.funcs, file.types
 	sort.SliceStable(funcs, func(i, j int) bool {
 		if funcs[i].fn.StartLine != funcs[j].fn.StartLine {
 			return funcs[i].fn.StartLine < funcs[j].fn.StartLine
@@ -2744,12 +2929,12 @@ func finishGeneric(a *Analysis, s *genSource, funcs []*genericFunc, types []*Typ
 	a.Functions = make([]Function, 0, len(funcs))
 	for _, f := range funcs {
 		res := engine.analyze(f)
-		f.fn.BigO = res.C.String()
-		f.fn.Evidence = res.Evidence
-		f.fn.Recursive = res.Recursive
-		f.calls = engine.callsOf(f)
-		f.fn.Calls = filterCalls(f.calls, local)
-		a.Functions = append(a.Functions, f.fn)
+		fn := f.fn
+		fn.BigO = res.C.String()
+		fn.Evidence = res.Evidence
+		fn.Recursive = res.Recursive
+		fn.Calls = filterCalls(engine.callsOf(f), local)
+		a.Functions = append(a.Functions, fn)
 		complexities = append(complexities, res.C)
 	}
 	typeByName := make(map[string]*TypeInfo, len(types))
@@ -2780,7 +2965,7 @@ func finishGeneric(a *Analysis, s *genSource, funcs []*genericFunc, types []*Typ
 		return a.Types[i].Name < a.Types[j].Name
 	})
 	a.Metrics.Types = len(a.Types)
-	a.Imports = dedupeSorted(imports)
+	a.Imports = dedupeSorted(file.imports)
 	if len(a.Imports) == 0 {
 		a.Imports = nil
 	}

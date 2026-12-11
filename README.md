@@ -152,6 +152,13 @@ The TypeScript server needs a compatible TypeScript 5.x installation. VibeDE
 finds a workspace `node_modules/typescript/lib/tsserver.js` first, then a
 global installation.
 
+Static structure and Big-O analysis is independent of language servers. It
+covers Go (AST-based) plus token-based analysis for Python, JavaScript,
+TypeScript, Rust, C, C++, Java, Kotlin, C#, Swift and PHP. Costs come from
+documented library complexity, loop/recursion shape, local container types,
+memoization guards and the definitions of called functions anywhere in the
+workspace; Ruby, YAML, Lua and shell files show metadata only.
+
 The vscode-html language service validates embedded CSS/JS, not HTML syntax
 itself. Missing HTML-syntax diagnostics are an upstream limitation, not a
 silent failure.
@@ -172,22 +179,98 @@ Each named function/method gets:
   - constant-bounded loops (`O(1)`) and collection ranges (`O(n)`);
   - known library costs (`sort.Slice`/`slices.Sort`/`.sort()` →
     `O(n log n)`, `sort.Search` → `O(log n)`, joins/splits/reads → `O(n)`);
-  - same-file helper composition (a helper called inside a loop multiplies);
+  - called functions cost what their own definitions cost, wherever they are
+    defined (see **Calls into other definitions** below); a call inside a
+    loop multiplies;
   - recursion shapes: single halving → `O(log n)`, two halving calls →
     `O(n log n)`, overlapping decrementing calls → `O(2^n)`, linear recursion →
     `O(n)`;
   - tree traversal: recursion inside a loop over `.children`, `.childNodes`,
     `.next`, `.left` or `.right` visits each node once → `O(n)`, instead of
-    multiplying the recursion by the loop.
+    multiplying the recursion by the loop;
+  - Rust closures: a closure passed to `.any`, `.all`, `.find`, `.position`,
+    `.fold`, `.for_each`, `.filter_map`, `.flat_map`, `.retain`, `.sort_by`…
+    (and to `.map`/`.filter` on an iterator chain) is a loop over its source, so
+    scans inside it multiply like a `for` body. `.map`/`.filter` on an
+    `Option`/`Result` run once. A source with a compile-time size (array
+    literal, literal range such as `(0..3)`, a `SCREAMING_CASE` constant) costs
+    `O(1)`. Work on the closure's own element (`r.cells.iter()`,
+    `lots[k].items.iter()`) is not multiplied by that closure: the elements'
+    members add up to one pass, except over `windows(k)` with a non-literal `k`.
+    `let f = |x| …` costs its body at every call of `f`. `if`/`match` branches
+    never multiply; only loops, closures run per element, and recursion do.
+  - parts of the data: a nested loop that walks the enclosing iteration's
+    own part does not multiply it, because over all iterations the parts add
+    up to one pass. That covers CSR/offset loops (`start[c]..start[c+1]`,
+    `nodes[start[c]:start[c+1]]`), explicit-stack tree walks
+    (`let node = &tree[stack[top]]; for b in &order[node.lo..node.hi]`),
+    worklists (`while let Some(u) = q.pop_front() { for v in &adj[u] }`,
+    Go's `u := q[0]; q = q[1:]`, Java's `q.poll()` and `adj.get(u)`), members
+    of each element (`for r in rows { for c in &r.cells }`) and a member's size
+    (`0..row.len()`). Bounds that move with a variable (`i..n`, `&v[i..]`), a
+    looked-up value that is not a size (`0..weights[i]`), a size plus a
+    variable, a growing accumulator (`out = append(out, v)`, `s += "x"`) and
+    unrelated data still multiply, and a sublinear search per part (a binary
+    search per row) keeps the factor. The evidence line says when a loop was
+    counted this way. Go applies it to `for`/`range` loops; the token-based
+    languages also to Rust closures, JS/Kotlin/Swift callbacks and calls on
+    the part (`r.cells.iter().count()`);
+  - Python comprehensions: a call in the element expression or a condition
+    runs once per item (`[st.find(k) for k in keys]` → `O(n²)`); a call that
+    wraps the comprehension or produces its first iterable runs once
+    (`sorted(x for x in xs)`), and a method of the item itself
+    (`line.split()` for `line in text.splitlines()`) is one pass overall.
 - **Evidence**: deterministic strings such as
-  `nested loop at line 24 → O(n)` or
-  `sort call at line 48 → O(n log n)`.
+  `nested loop at line 24 → O(n)`, `sort call at line 48 → O(n log n)` or
+  `calls Squads.claim() [sim/src/bots/squad.rs:220] at line 475 → O(n)`. At
+  most 30 lines are kept per function; when there are more, the costliest
+  ones stay (in source order), so the lines that explain the result are not
+  cut.
 
-Big-O is an estimate, not a measurement. Cross-file/cross-package calls and
-unknown external methods are treated as `O(1)` unless a known standard-library
-cost matches. Calls whose arguments are all literals/composite literals do not
+### Calls into other definitions
+
+A call costs its callee's Big-O, found in the callee's own definition in the
+same file, another file, or another package of the workspace. Evidence names
+the definition (`[path:line]`) when it is in another file.
+
+- **Go** type-checks the file's package with `go/types`, together with the
+  module's own packages it imports (loaded from source under the `go.mod`
+  module path), so `x.Method()`, `pkg.Func()` and calls into sibling files
+  reach the exact declaration. Other imports are empty stand-ins: their calls
+  keep the documented library costs above. A file excluded by the host's
+  build constraints (`//go:build js && wasm`) is loaded under a platform it
+  matches.
+- **Token-based languages** index every file of the same family in the
+  workspace (JS/TS together, C/C++ together; at most 4000 files / 64 MiB) and
+  resolve, in order: same-file functions; `self`/`this`/`Self::` and
+  `Type::f()`/`Type.f()`; the receiver's type, inferred from parameter and
+  `let`/`var` annotations, constructors (`Foo::new()`, `new Foo()`,
+  `Foo(...)`), field chains through struct fields (`cx.squads.claim_of()`),
+  indexing, `Some(x) = …`, tuple lets, declared return types and the item type
+  of Rust iterator closures and `for` loops; `module::f()`/`module.f()` by
+  file name; and finally a method name that is unique in the closest
+  directory and whose parameter count fits. Trait default and base-class
+  methods count for types that declare them.
+- A receiver of a known library type stays a library call even when a
+  project type defines a method of that name (`keys.release(k)` on Bevy's
+  `ButtonInput` is not `Squads.release`). Generic std/framework names (`get`,
+  `insert`, `update`, `spawn`, …) resolve only through a known receiver type.
+  A bare call through a variable (a closure or function parameter) is not a
+  project function. Each Rust file under `tests/`, `examples/` or `benches/`
+  is its own crate and invisible to other files. Ties between equally close
+  definitions stay unresolved.
+- The engine marks every cached analysis stale when any workspace file
+  changes, since a callee may live in it; unchanged files are not re-parsed.
+  Each request starts from an empty memo, so results do not depend on which
+  files were opened before.
+
+Big-O is an estimate, not a measurement. Unknown external methods are treated
+as `O(1)` unless a known standard-library cost matches. Calls whose arguments
+are all literals/composite literals (and that have no receiver) do not
 inherit a helper's input-dependent cost (`fib(6)` is constant work for its
-caller). The UI always labels the estimate as static.
+caller). Every independent input size counts as `n`, so composing calls
+multiplies sizes that are separate or small in practice, and an over-estimated
+helper raises its callers too. The UI always labels the estimate as static.
 
 ## Deterministic diagrams
 
@@ -345,7 +428,7 @@ internal/workspace    Root sandbox, file tree, language detection
 internal/watch        Recursive fsnotify watcher + bounded content snapshots
 internal/diff         Myers line diff with a bounded fallback
 internal/lsp          JSON-RPC/LSP client, server registry, diagnostics, nav
-internal/analyze      Go AST + generic lexers, complexity, Big-O, diagram builders
+internal/analyze      Go AST/go/types + generic lexers, complexity, Big-O with workspace-wide call resolution, diagram builders
 internal/diagram      Graph model, deterministic layout, SVG/DOT/Mermaid renderers
 internal/highlight    Shared syntax tokenizer for the viewer
 internal/server       HTTP API (sources read-only) with .rab archive, SSE broker
@@ -410,8 +493,11 @@ headers are required because there is no cgo compilation.
 - UML diagrams span the current Go package or directory; use-case and import
   diagrams describe the current file.
 - HTML servers do not report HTML syntax errors (embedded CSS/JS only).
-- Java, YAML, Lua and shell support is registry-driven and depends on optional
-  external servers.
+- Java, YAML, Lua, Ruby and shell diagnostics are registry-driven and depend on
+  optional external servers; only the languages listed above get static Big-O.
+- Big-O assumes documented average-case container costs (hash lookups O(1)) and
+  single-variable input size. Multi-variable bounds, lazy evaluation, allocator
+  behavior and adversarial hash collisions are not modeled.
 - The read-only viewer caps rendered lines (12,000 by default); analysis and
   diagnostics still cover the whole file.
 - The GUI is a native Go window embedding WebKit; it intentionally uses HTML

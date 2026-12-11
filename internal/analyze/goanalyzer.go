@@ -7,12 +7,20 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"go/types"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 func analyzeGo(path string, src []byte) (Analysis, error) {
+	return analyzeGoIn(nil, path, src)
+}
+
+// analyzeGoIn analyzes one Go file. view (nil: this file alone) is its
+// type-checked package with the module packages it imports; calls into any
+// of them cost what the callee's own declaration costs.
+func analyzeGoIn(view *goView, path string, src []byte) (Analysis, error) {
 	a := Analysis{
 		Path:      path,
 		Language:  "go",
@@ -22,10 +30,19 @@ func analyzeGo(path string, src []byte) (Analysis, error) {
 		Functions: []Function{},
 		Types:     []TypeInfo{},
 	}
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, src, parser.ParseComments|parser.AllErrors)
-	if file == nil {
-		return a, err
+	var fset *token.FileSet
+	var file *ast.File
+	var err error
+	unit := view.file(path, src)
+	if unit != nil {
+		fset, file, err = view.fset, unit.file, unit.err
+	} else {
+		fset = token.NewFileSet()
+		file, err = parser.ParseFile(fset, path, src, parser.ParseComments|parser.AllErrors)
+		if file == nil {
+			return a, err
+		}
+		view, unit = singleGoView(fset, path, src, file, err)
 	}
 	if err != nil {
 		a.Notes = append(a.Notes, "parse error: "+err.Error())
@@ -97,8 +114,6 @@ func analyzeGo(path string, src []byte) (Analysis, error) {
 	}
 
 	// Collect declarations first, so call composition has a complete table.
-	freeFuncs := make(map[string]*ast.FuncDecl)
-	methodNames := make(map[string][]*ast.FuncDecl)
 	decls := make([]*ast.FuncDecl, 0)
 	for _, decl := range file.Decls {
 		fd, ok := decl.(*ast.FuncDecl)
@@ -106,12 +121,7 @@ func analyzeGo(path string, src []byte) (Analysis, error) {
 			continue
 		}
 		decls = append(decls, fd)
-		if fd.Recv == nil {
-			if _, exists := freeFuncs[fd.Name.Name]; !exists {
-				freeFuncs[fd.Name.Name] = fd
-			}
-		} else {
-			methodNames[fd.Name.Name] = append(methodNames[fd.Name.Name], fd)
+		if fd.Recv != nil {
 			base := receiverBase(fd)
 			if ti := types[base]; ti != nil {
 				ti.Methods = append(ti.Methods, Method{
@@ -122,14 +132,8 @@ func analyzeGo(path string, src []byte) (Analysis, error) {
 		}
 	}
 
-	ga := &goBigO{
-		fset:     fset,
-		src:      src,
-		free:     freeFuncs,
-		methods:  methodNames,
-		memo:     make(map[string]BigOResult),
-		visiting: make(map[string]bool),
-	}
+	sess := &goSession{view: view, engines: make(map[*goSrcFile]*goBigO)}
+	ga := sess.engine(unit)
 	localNames := make(map[string]bool, len(decls))
 	var complexities []Complexity
 	for _, fd := range decls {
@@ -448,10 +452,17 @@ type BigOResult struct {
 type goBigO struct {
 	fset     *token.FileSet
 	src      []byte
-	free     map[string]*ast.FuncDecl
-	methods  map[string][]*ast.FuncDecl
+	free     map[string]*ast.FuncDecl // this file's functions
+	sess     *goSession
+	unit     *goSrcFile
+	info     *types.Info
 	memo     map[string]BigOResult
 	visiting map[string]bool
+	handoff  map[*ast.ForStmt]bool
+	consts   map[string]bool
+	strVars  map[string]bool
+	// scopes are the enclosing loops' per-iteration names (goamortize.go).
+	scopes []goLoopScope
 }
 
 func (g *goBigO) analyze(fd *ast.FuncDecl) BigOResult {
@@ -468,6 +479,10 @@ func (g *goBigO) analyze(fd *ast.FuncDecl) BigOResult {
 	g.visiting[key] = true
 	defer delete(g.visiting, key)
 
+	savedStrs := g.strVars
+	g.strVars = goStringVars(fd)
+	defer func() { g.strVars = savedStrs }()
+
 	c := O1()
 	var evidence []string
 	if fd.Body != nil {
@@ -482,9 +497,7 @@ func (g *goBigO) analyze(fd *ast.FuncDecl) BigOResult {
 	if c.IsConstant() && !rec.Recursive && len(evidence) == 0 {
 		evidence = append(evidence, "no loops or recursion detected → O(1)")
 	}
-	if len(evidence) > 30 {
-		evidence = evidence[:30]
-	}
+	evidence = capEvidence(evidence, maxEvidence)
 	r := BigOResult{C: c, Evidence: evidence, Recursive: rec.Recursive, Calls: calls}
 	g.memo[key] = r
 	return r
@@ -568,9 +581,30 @@ func (g *goBigO) stmt(st ast.Stmt) (Complexity, []string) {
 		}
 		return c, ev
 	case *ast.ForStmt:
+		if g.handoff[t] {
+			bc, bev := g.block(t.Body.List)
+			ev := append([]string{fmt.Sprintf("index-handoff loop at line %d continues the enclosing scan → amortized O(1) per outer step", g.line(t))}, bev...)
+			return bc, ev
+		}
+		inner := handoffLoops(t)
+		for _, hl := range inner {
+			g.handoff[hl] = true
+		}
 		factor, desc := g.forFactor(t)
+		if factor.NPow > 0 && g.amortizedLoop(t) {
+			factor, desc = O1(), "loop walks the enclosing iteration's own part of the data (the parts add up to one pass) → amortized O(1) per outer step"
+		}
+		g.scopes = append(g.scopes, loopScope(t))
 		bc, bev := g.block(t.Body.List)
+		g.scopes = g.scopes[:len(g.scopes)-1]
+		for _, hl := range inner {
+			delete(g.handoff, hl)
+		}
 		c := bc.Mul(factor)
+		if factor.NPow > 0 && bodyStringConcat(t.Body, g.strVars) {
+			c = c.Mul(ON())
+			bev = append(bev, fmt.Sprintf("string concatenation copies the prefix inside the loop at line %d → %s", g.line(t), c))
+		}
 		ev := append([]string{fmt.Sprintf("%s at line %d", desc, g.line(t))}, bev...)
 		if t.Init != nil {
 			ic, iev := g.stmt(t.Init)
@@ -597,8 +631,17 @@ func (g *goBigO) stmt(st ast.Stmt) (Complexity, []string) {
 				desc = "range over a small constant → O(1)"
 			}
 		}
+		if g.amortizedLoop(t) {
+			factor, desc = O1(), "range walks the enclosing iteration's own part of the data (the parts add up to one pass) → amortized O(1) per outer step"
+		}
+		g.scopes = append(g.scopes, loopScope(t))
 		bc, bev := g.block(t.Body.List)
+		g.scopes = g.scopes[:len(g.scopes)-1]
 		c := bc.Mul(factor)
+		if bodyStringConcat(t.Body, g.strVars) {
+			c = c.Mul(ON())
+			bev = append(bev, fmt.Sprintf("string concatenation copies the prefix inside the loop at line %d → %s", g.line(t), c))
+		}
 		ev := []string{fmt.Sprintf("%s at line %d", desc, g.line(t))}
 		ev = append(ev, bev...)
 		return c, ev
@@ -683,11 +726,375 @@ func (g *goBigO) stmt(st ast.Stmt) (Complexity, []string) {
 	return O1(), nil
 }
 
+func collectGoConsts(file *ast.File) map[string]bool {
+	out := make(map[string]bool)
+	for _, d := range file.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, n := range vs.Names {
+				if i < len(vs.Values) {
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.INT {
+						out[n.Name] = true
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// bodyHalving reports a loop whose induction variable is halved or doubled in
+// the body rather than the post statement, e.g. `for exp > 0 { exp >>= 1 }`.
+func (g *goBigO) bodyHalving(f *ast.ForStmt) bool {
+	if f.Cond == nil || f.Body == nil {
+		return false
+	}
+	ids := identSet(f.Cond)
+	found := false
+	ast.Inspect(f.Body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || !assignTouches(as, ids) {
+			return true
+		}
+		if halvingPost(as) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func assignTouches(as *ast.AssignStmt, ids map[string]bool) bool {
+	for _, lhs := range as.Lhs {
+		if id, ok := lhs.(*ast.Ident); ok && ids[id.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+// containsDivideByTwo finds `(a+b)/2` or `mid/2` anywhere in an expression.
+func containsDivideByTwo(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		be, ok := n.(*ast.BinaryExpr)
+		if !ok || be.Op != token.QUO {
+			return true
+		}
+		if lit, ok := be.Y.(*ast.BasicLit); ok && lit.Kind == token.INT && lit.Value == "2" {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// varargDrivenCall reports a helper whose loops only range over its variadic
+// parameter. Called with a fixed number of arguments, that work is O(1) at the
+// call site even though the callee's own Big-O is O(n) in that slice.
+func varargDrivenCall(fd *ast.FuncDecl, call *ast.CallExpr) bool {
+	if fd.Body == nil || fd.Type == nil || fd.Type.Params == nil {
+		return false
+	}
+	if len(call.Args) > 0 {
+		if _, ok := call.Args[len(call.Args)-1].(*ast.Ellipsis); ok {
+			return false
+		}
+	}
+	name := ""
+	for _, f := range fd.Type.Params.List {
+		if _, ok := f.Type.(*ast.Ellipsis); ok && len(f.Names) > 0 {
+			name = f.Names[0].Name
+		}
+	}
+	if name == "" {
+		return false
+	}
+	found, ok := false, true
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if !ok {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.ForStmt:
+			ok = false
+			return false
+		case *ast.RangeStmt:
+			found = true
+			id, isIdent := x.X.(*ast.Ident)
+			if !isIdent || id.Name != name {
+				ok = false
+				return false
+			}
+		}
+		return true
+	})
+	return found && ok
+}
+
+func goStringVars(fd *ast.FuncDecl) map[string]bool {
+	out := make(map[string]bool)
+	if fd.Type != nil && fd.Type.Params != nil {
+		for _, f := range fd.Type.Params.List {
+			if id, ok := f.Type.(*ast.Ident); ok && id.Name == "string" {
+				for _, n := range f.Names {
+					out[n.Name] = true
+				}
+			}
+		}
+	}
+	if fd.Body == nil {
+		return out
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.DeclStmt:
+			gd, ok := x.Decl.(*ast.GenDecl)
+			if !ok {
+				return true
+			}
+			for _, sp := range gd.Specs {
+				vs, ok := sp.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				if id, ok := vs.Type.(*ast.Ident); ok && id.Name == "string" {
+					for _, n := range vs.Names {
+						out[n.Name] = true
+					}
+				}
+			}
+		case *ast.AssignStmt:
+			if x.Tok != token.DEFINE || len(x.Lhs) != len(x.Rhs) {
+				return true
+			}
+			for i, lhs := range x.Lhs {
+				id, ok := lhs.(*ast.Ident)
+				if !ok {
+					continue
+				}
+				if lit, ok := x.Rhs[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					out[id.Name] = true
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func bodyStringConcat(body *ast.BlockStmt, strVars map[string]bool) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			id, ok := lhs.(*ast.Ident)
+			if !ok || !strVars[id.Name] {
+				continue
+			}
+			if as.Tok == token.ADD_ASSIGN {
+				found = true
+				return false
+			}
+			if as.Tok == token.ASSIGN {
+				for _, rhs := range as.Rhs {
+					if be, ok := rhs.(*ast.BinaryExpr); ok && be.Op == token.ADD &&
+						goExprIdents(be)[id.Name] {
+						found = true
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// handoffLoops finds inner loops that continue the outer loop's scan: the
+// inner index is seeded from the outer one and the outer index is advanced to
+// the inner index afterwards. Together they visit each element once.
+func handoffLoops(outer *ast.ForStmt) []*ast.ForStmt {
+	outerVar := goInitVar(outer.Init)
+	if outerVar == "" || outer.Cond == nil || !goExprIdents(outer.Cond)[outerVar] {
+		return nil
+	}
+	var out []*ast.ForStmt
+	ast.Inspect(outer.Body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		inner, ok := n.(*ast.ForStmt)
+		if !ok {
+			return true
+		}
+		if inner.Init != nil || inner.Cond == nil || goHasNestedLoop(inner.Body) {
+			return true
+		}
+		if goExprIdents(inner.Cond)[outerVar] && goUpdatesVar(inner.Body, outerVar) {
+			out = append(out, inner)
+			return false
+		}
+		for v := range goExprIdents(inner.Cond) {
+			if v == outerVar {
+				continue
+			}
+			if goSeededFrom(outer.Body, inner.Body, v, outerVar) &&
+				goAssignsFrom(outer.Body, inner.Body, inner.End(), outerVar, v) {
+				out = append(out, inner)
+				return false
+			}
+		}
+		return true
+	})
+	return out
+}
+
+func goUpdatesVar(body *ast.BlockStmt, name string) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.IncDecStmt:
+			if id, ok := x.X.(*ast.Ident); ok && id.Name == name {
+				found = true
+			}
+		case *ast.AssignStmt:
+			if goAssignsName(x, name) {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func goInitVar(init ast.Stmt) string {
+	as, ok := init.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 {
+		return ""
+	}
+	id, ok := as.Lhs[0].(*ast.Ident)
+	if !ok {
+		return ""
+	}
+	return id.Name
+}
+
+func goHasNestedLoop(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		switch n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func goSeededFrom(node, skip ast.Node, target, source string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if found || n == nil || n == skip {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || !goAssignsName(as, target) {
+			return true
+		}
+		for _, rhs := range as.Rhs {
+			if goExprIdents(rhs)[source] {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func goAssignsFrom(node, skip ast.Node, after token.Pos, lhs, rhs string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if found || n == nil || n == skip {
+			return false
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || as.Pos() < after || !goAssignsName(as, lhs) || len(as.Rhs) != 1 {
+			return true
+		}
+		ids := goExprIdents(as.Rhs[0])
+		if ids[rhs] && !ids[lhs] {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func goAssignsName(as *ast.AssignStmt, name string) bool {
+	for _, lhs := range as.Lhs {
+		if id, ok := lhs.(*ast.Ident); ok && id.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func goExprIdents(e ast.Expr) map[string]bool {
+	out := make(map[string]bool)
+	if e == nil {
+		return out
+	}
+	ast.Inspect(e, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			out[id.Name] = true
+		}
+		return true
+	})
+	return out
+}
+
 func (g *goBigO) forFactor(f *ast.ForStmt) (Complexity, string) {
-	if constantForBound(f) {
+	if g.constantForBound(f) {
 		return O1(), "bounded loop over a constant → O(1)"
 	}
-	if halvingPost(f.Post) {
+	if halvingPost(f.Post) || g.bodyHalving(f) {
 		return OLogN(), "halving loop → O(log n)"
 	}
 	if f.Cond != nil && g.binarySearchBody(f) {
@@ -696,7 +1103,7 @@ func (g *goBigO) forFactor(f *ast.ForStmt) (Complexity, string) {
 	return ON(), "loop → O(n)"
 }
 
-func constantForBound(f *ast.ForStmt) bool {
+func (g *goBigO) constantForBound(f *ast.ForStmt) bool {
 	if f.Cond == nil || f.Init == nil {
 		return false
 	}
@@ -707,7 +1114,7 @@ func constantForBound(f *ast.ForStmt) bool {
 	// A bounded loop must start at a constant; `for i := n; i > 0; i /= 2`
 	// looks like a constant lower bound but is logarithmic.
 	for _, rhs := range as.Rhs {
-		if !isConstantExpr(rhs) {
+		if !g.isConstantExpr(rhs) {
 			return false
 		}
 	}
@@ -720,17 +1127,19 @@ func constantForBound(f *ast.ForStmt) bool {
 	default:
 		return false
 	}
-	return isConstantExpr(be.Y) || isConstantExpr(be.X)
+	return g.isConstantExpr(be.Y) || g.isConstantExpr(be.X)
 }
 
-func isConstantExpr(e ast.Expr) bool {
+func (g *goBigO) isConstantExpr(e ast.Expr) bool {
 	switch x := e.(type) {
 	case *ast.BasicLit:
 		return x.Kind == token.INT
+	case *ast.Ident:
+		return g.consts[x.Name]
 	case *ast.UnaryExpr:
-		return isConstantExpr(x.X)
+		return g.isConstantExpr(x.X)
 	case *ast.ParenExpr:
-		return isConstantExpr(x.X)
+		return g.isConstantExpr(x.X)
 	}
 	return false
 }
@@ -806,7 +1215,7 @@ func (g *goBigO) binarySearchBody(f *ast.ForStmt) bool {
 			if len(x.Rhs) == 1 && len(x.Lhs) == 1 {
 				if id, ok := x.Lhs[0].(*ast.Ident); ok {
 					midVars[id.Name] = true
-					if midDivides(x.Rhs[0]) {
+					if containsDivideByTwo(x.Rhs[0]) {
 						hasMidDiv = true
 					}
 				}
@@ -937,7 +1346,7 @@ func (g *goBigO) call(call *ast.CallExpr) (Complexity, []string) {
 			ev = append(ev, "make → O(n) allocation")
 		default:
 			if fd := g.free[name]; fd != nil {
-				if constantCallArgs(call.Args) {
+				if constantCallArgs(call.Args) || varargDrivenCall(fd, call) {
 					c = O1()
 				} else {
 					r := g.analyze(fd)
@@ -946,11 +1355,17 @@ func (g *goBigO) call(call *ast.CallExpr) (Complexity, []string) {
 						ev = append(ev, fmt.Sprintf("calls %s() → %s", name, c))
 					}
 				}
+			} else if d, ok := g.resolveCall(call); ok {
+				c, ev = g.callDecl(d, call)
 			} else {
 				c = O1()
 			}
 		}
 	case *ast.SelectorExpr:
+		if d, ok := g.resolveCall(call); ok {
+			c, ev = g.callDecl(d, call)
+			break
+		}
 		pkg := ""
 		if id, ok := fun.X.(*ast.Ident); ok {
 			pkg = id.Name
@@ -960,7 +1375,11 @@ func (g *goBigO) call(call *ast.CallExpr) (Complexity, []string) {
 			ev = append(ev, fmt.Sprintf("%s.%s → %s at line %d", pkg, fun.Sel.Name, c, g.line(call)))
 		}
 	default:
-		c = O1()
+		if d, ok := g.resolveCall(call); ok {
+			c, ev = g.callDecl(d, call)
+		} else {
+			c = O1()
+		}
 	}
 	return c, ev
 }
@@ -1066,6 +1485,13 @@ func externalCost(pkg, name string) Complexity {
 		case "NewReader", "NewScanner":
 			return O1()
 		}
+	case "heap", "container/heap":
+		switch name {
+		case "Push", "Pop", "Fix", "Remove":
+			return OLogN()
+		case "Init":
+			return ON()
+		}
 	}
 	switch name {
 	case "Sort", "SortFunc", "SortStableFunc":
@@ -1151,6 +1577,10 @@ func (g *goBigO) recursion(fd *ast.FuncDecl) recResult {
 	if len(calls) == 0 {
 		return recResult{}
 	}
+	recCount := len(calls)
+	if recCount >= 2 && goCallsExclusive(fd.Body, calls) {
+		recCount = 1
+	}
 	halving := false
 	decrement := false
 	linear := false
@@ -1165,13 +1595,13 @@ func (g *goBigO) recursion(fd *ast.FuncDecl) recResult {
 	var c Complexity
 	var shape string
 	switch {
-	case len(calls) == 1 && halving:
+	case recCount == 1 && halving:
 		c, shape = OLogN(), "single halving recursive call → O(log n)"
-	case len(calls) >= 2 && halving && !decrement:
+	case recCount >= 2 && halving && !decrement:
 		c, shape = ONLogN(), "two divide-and-conquer recursive calls → O(n log n)"
-	case len(calls) >= 2 && decrement:
+	case recCount >= 2 && decrement:
 		c, shape = OExp(), "overlapping recursive calls with decremented input → O(2^n)"
-	case len(calls) == 1:
+	case recCount == 1:
 		c, shape = ON(), "single recursive call → O(n)"
 	case !halving && !decrement && linear:
 		c, shape = ON(), "recursive traversal → O(n)"
@@ -1189,6 +1619,66 @@ func (g *goBigO) recursion(fd *ast.FuncDecl) recResult {
 	}
 }
 
+type goIfRange struct {
+	ifPos     token.Pos
+	lo, hi    token.Pos
+	branch    int
+	hasReturn bool
+}
+
+// goCallsExclusive reports whether recursive calls are alternatives: opposite
+// branches of one if, or one inside a returning branch and the other after it.
+func goCallsExclusive(body *ast.BlockStmt, calls []*ast.CallExpr) bool {
+	var ranges []goIfRange
+	ast.Inspect(body, func(n ast.Node) bool {
+		x, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		add := func(block ast.Stmt, branch int) {
+			if block == nil {
+				return
+			}
+			br := goIfRange{ifPos: x.Pos(), lo: block.Pos(), hi: block.End(), branch: branch}
+			ast.Inspect(block, func(m ast.Node) bool {
+				switch m.(type) {
+				case *ast.ReturnStmt, *ast.BranchStmt:
+					br.hasReturn = true
+				}
+				return true
+			})
+			ranges = append(ranges, br)
+		}
+		add(x.Body, 0)
+		add(x.Else, 1)
+		return true
+	})
+	if len(ranges) == 0 {
+		return false
+	}
+	inside := func(r goIfRange, c *ast.CallExpr) bool { return r.lo <= c.Pos() && c.End() <= r.hi }
+	for i := 0; i < len(calls); i++ {
+		for j := i + 1; j < len(calls); j++ {
+			exclusive := false
+			for _, r1 := range ranges {
+				for _, r2 := range ranges {
+					if r1.ifPos == r2.ifPos && r1.branch != r2.branch &&
+						inside(r1, calls[i]) && inside(r2, calls[j]) {
+						exclusive = true
+					}
+				}
+				if r1.hasReturn && inside(r1, calls[i]) != inside(r1, calls[j]) {
+					exclusive = true
+				}
+			}
+			if !exclusive {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (g *goBigO) halvingVars(body *ast.BlockStmt) map[string]bool {
 	out := make(map[string]bool)
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -1200,7 +1690,7 @@ func (g *goBigO) halvingVars(body *ast.BlockStmt) map[string]bool {
 		if !ok {
 			return true
 		}
-		if midDivides(as.Rhs[0]) {
+		if containsDivideByTwo(as.Rhs[0]) {
 			out[id.Name] = true
 		}
 		return true

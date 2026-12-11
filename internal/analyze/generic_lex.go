@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // lexStyle selects the comment/string syntax understood by maskSource.
@@ -341,6 +342,11 @@ func scanRustChar(src []byte, i int) (int, bool) {
 			return k + 1, true
 		}
 		return i + 1, false
+	}
+	// Any one character between quotes, punctuation included: '(' or 'é'.
+	// A lifetime ('a, 'static) is never closed by a quote right after.
+	if _, n := utf8.DecodeRune(src[j:]); j+n < len(src) && src[j+n] == '\'' && src[j] != '\'' {
+		return j + n + 1, true
 	}
 	k := j
 	for k < len(src) && k-j <= 8 && src[k] != '\n' {

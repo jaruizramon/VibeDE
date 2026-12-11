@@ -1,7 +1,8 @@
 // Package analyze provides language-aware structure, complexity and Big-O
-// analysis. Go analysis uses go/ast; other languages use a deterministic
-// token/indentation analyzer. Results are static estimates, not runtime
-// measurements.
+// analysis. Go analysis uses go/ast and go/types; other languages use a
+// deterministic token/indentation analyzer. A call costs its callee's own
+// definition wherever it lives in the workspace. Results are static
+// estimates, not runtime measurements.
 package analyze
 
 // Analysis is the complete static view of one file.

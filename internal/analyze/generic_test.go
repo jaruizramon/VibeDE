@@ -1018,3 +1018,265 @@ func TestGenericUnsupportedLanguage(t *testing.T) {
 		t.Fatalf("dominant = %q", a.Metrics.DominantBigO)
 	}
 }
+
+func TestRustClosureBigO(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		want     string
+		evidence string
+	}{
+		{
+			name: "scan inside a map closure multiplies",
+			src: `fn f(xs: &[u32], ys: &[u32]) -> usize {
+    xs.iter().map(|x| ys.iter().filter(|y| *y == x).count()).sum()
+}
+`,
+			want: "O(n²)", evidence: "nested iteration callback",
+		},
+		{
+			name: "any inside any",
+			src: `fn f(xs: &[u32], ys: &[u32]) -> bool {
+    xs.iter().any(|x| ys.iter().any(|y| x == y))
+}
+`,
+			want: "O(n²)",
+		},
+		{
+			name: "for loop inside for_each",
+			src: `fn f(xs: &[u32], ys: &[u32]) -> u32 {
+    let mut t = 0;
+    xs.iter().for_each(|x| { for y in ys { t += x * y; } });
+    t
+}
+`,
+			want: "O(n²)",
+		},
+		{
+			name: "retain with a membership scan",
+			src: `fn f(xs: &mut Vec<u32>, ys: &[u32]) {
+    xs.retain(|x| ys.contains(x));
+}
+`,
+			want: "O(n²)",
+		},
+		{
+			name: "sort comparator that scans",
+			src: `fn f(xs: &mut Vec<u32>, ys: &[u32]) {
+    xs.sort_by_key(|x| ys.iter().filter(|y| *y < x).count());
+}
+`,
+			want: "O(n² log n)",
+		},
+		{
+			name: "Option::map runs its closure once",
+			src: `fn f(xs: &[u32], k: usize) -> Option<usize> {
+    xs.get(k).map(|v| xs.iter().filter(|x| *x == v).count())
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "literal range is not a loop over n",
+			src: `fn f(ys: &[u32]) -> usize {
+    (0..3).map(|k| ys.iter().filter(|y| **y == k).count()).sum()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "literal array and constant table are fixed size",
+			src: `const DIRS: [u32; 4] = [1, 2, 3, 4];
+fn f(ys: &[u32]) -> usize {
+    let a: usize = [1u32, 2, 3].iter().map(|k| ys.iter().filter(|y| **y == *k).count()).sum();
+    let b: usize = DIRS.iter().map(|k| ys.iter().filter(|y| **y == *k).count()).sum();
+    a + b
+}
+fn dir_index(d: u32) -> Option<usize> { DIRS.iter().position(|&o| o == d) }
+`,
+			want: "O(n)",
+		},
+		{
+			name: "windows of literal width",
+			src: `fn f(values: &[i32]) -> Vec<i32> {
+    values.windows(3).map(|w| *w.iter().max().unwrap()).collect()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "chunks add up to one pass",
+			src: `fn f(values: &[f64], k: usize) -> Vec<f64> {
+    values.chunks(k).map(|c| c.iter().filter(|x| **x > 0.0).count() as f64).collect()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "windows of variable width overlap",
+			src: `fn f(values: &[i32], width: usize) -> Vec<usize> {
+    values.windows(width).map(|w| w.iter().filter(|x| **x > 0).count()).collect()
+}
+`,
+			want: "O(n²)",
+		},
+		{
+			name: "members of each element are one pass over the data",
+			src: `struct Row { cells: Vec<bool> }
+fn f(rows: &[Row]) -> usize {
+    rows.iter().map(|r| r.cells.iter().filter(|c| **c).count()).sum()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "members reached by indexing with the element",
+			src: `struct Lot { items: Vec<u32> }
+fn f(ids: &[usize], lots: &[Lot]) -> usize {
+    ids.iter().map(|k| lots[*k].items.iter().filter(|i| **i > 0).count()).sum()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "local closure called once per element",
+			src: `fn f(xs: &[u32], ys: &[u32]) -> usize {
+    let hits = |k: u32| ys.iter().filter(|y| **y == k).count();
+    xs.iter().map(|x| hits(*x)).sum()
+}
+`,
+			want: "O(n²)", evidence: "calls closure hits()",
+		},
+		{
+			name: "local closure called once",
+			src: `fn f(xs: &[u32], ys: &[u32]) -> usize {
+    let hits = |k: u32| ys.iter().filter(|y| **y == k).count();
+    hits(xs[0]) + xs.len()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "closure called inside a closure inside a loop",
+			src: `fn f(pawns: &[u32], squads: &[u32], trucks: &[u32]) -> usize {
+    let free = |p: u32| !squads.iter().any(|s| *s == p);
+    let mut t = 0;
+    for k in trucks {
+        if !pawns.iter().any(|p| free(*p) && *p != *k) { t += 1; }
+    }
+    t
+}
+`,
+			want: "O(n³)",
+		},
+		{
+			name: "nested if and match never multiply",
+			src: `fn f(xs: &[u32], a: bool, b: bool) -> usize {
+    if a {
+        if b { xs.iter().filter(|x| **x > 1).count() }
+        else if xs.iter().any(|x| *x == 9) { xs.iter().filter(|x| **x < 5).count() }
+        else { 0 }
+    } else {
+        match xs.first() {
+            Some(1) => xs.iter().filter(|x| **x == 1).count(),
+            _ => xs.iter().filter(|x| **x == 2).count(),
+        }
+    }
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "tree recursion through a closure is one visit per node",
+			src: `struct Node { children: Vec<Node> }
+fn count(n: &Node) -> usize {
+    1 + n.children.iter().map(|c| count(c)).sum::<usize>()
+}
+`,
+			want: "O(n)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := mustAnalyze(t, "f.rs", "rust", tc.src)
+			var fn *Function
+			for i := range a.Functions {
+				if a.Functions[i].Name == "f" || a.Functions[i].Name == "count" {
+					fn = &a.Functions[i]
+				}
+			}
+			if fn == nil {
+				t.Fatalf("no function analyzed in %+v", a.Functions)
+			}
+			if fn.BigO != tc.want {
+				t.Fatalf("%s BigO = %s, want %s (evidence %v)", fn.Name, fn.BigO, tc.want, fn.Evidence)
+			}
+			if tc.evidence != "" && !hasEvidence(fn, tc.evidence) {
+				t.Fatalf("%s evidence = %v, want substring %q", fn.Name, fn.Evidence, tc.evidence)
+			}
+		})
+	}
+}
+
+func TestRustCollectionConstructorKinds(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "HashSet::new insert is O(1)",
+			src: `use std::collections::HashSet;
+fn f(xs: &[u32]) -> usize {
+    let mut seen = HashSet::new();
+    for x in xs { seen.insert(*x); }
+    seen.len()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "qualified HashMap with turbofish",
+			src: `fn f(xs: &[u32]) -> usize {
+    let mut m = std::collections::HashMap::<u32, u32>::with_capacity(8);
+    for x in xs { m.insert(*x, 1); }
+    m.len()
+}
+`,
+			want: "O(n)",
+		},
+		{
+			name: "BTreeMap::new insert is O(log n)",
+			src: `use std::collections::BTreeMap;
+fn f(xs: &[u32]) -> usize {
+    let mut m = BTreeMap::new();
+    for x in xs { m.insert(*x, 1); }
+    m.len()
+}
+`,
+			want: "O(n log n)",
+		},
+		{
+			name: "Vec insert at the front still shifts",
+			src: `fn f(xs: &[u32]) -> Vec<u32> {
+    let mut v = Vec::new();
+    for x in xs { v.insert(0, *x); }
+    v
+}
+`,
+			want: "O(n²)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := mustAnalyze(t, "f.rs", "rust", tc.src)
+			fn := fnByKey(a, "f", "")
+			if fn == nil {
+				t.Fatalf("f not found in %+v", a.Functions)
+			}
+			if fn.BigO != tc.want {
+				t.Fatalf("BigO = %s, want %s (evidence %v)", fn.BigO, tc.want, fn.Evidence)
+			}
+		})
+	}
+}

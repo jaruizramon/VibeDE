@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -15,21 +16,39 @@ type genRange struct {
 }
 
 type genericBigO struct {
-	s        *genSource
-	fam      genFamily
+	s    *genSource
+	lang string
+	fam  genFamily
+	file *genFile
+	sess *genSession
+	// free and methods index this file's own functions (first definition
+	// of a name wins), which is how same-file calls have always resolved.
 	free     map[string]*genericFunc
 	methods  map[string]*genericFunc
 	memo     map[*genericFunc]BigOResult
 	visiting map[*genericFunc]bool
+	// varTypes maps a local variable to a container kind inferred from its
+	// constructor or declaration for the function currently being analyzed.
+	varTypes map[string]string
+	// binds and loops describe the function being analyzed for receiver
+	// type inference: its variable bindings and its loops/callbacks.
+	binds     []varBind
+	loops     []braceLoop
+	cur       *genericFunc
+	typeDepth int
 
 	nestedLines map[*genericFunc][]genRange
 	nestedToks  map[*genericFunc][]genRange
 }
 
-func newGenericBigO(s *genSource, fam genFamily, funcs []*genericFunc) *genericBigO {
+func newGenericBigO(file *genFile, sess *genSession) *genericBigO {
+	s, funcs := file.s, file.funcs
 	e := &genericBigO{
 		s:        s,
-		fam:      fam,
+		lang:     s.lang,
+		fam:      file.fam,
+		file:     file,
+		sess:     sess,
 		free:     make(map[string]*genericFunc),
 		methods:  make(map[string]*genericFunc),
 		memo:     make(map[*genericFunc]BigOResult),
@@ -99,6 +118,12 @@ func (e *genericBigO) analyze(f *genericFunc) BigOResult {
 	e.visiting[f] = true
 	defer delete(e.visiting, f)
 
+	savedTypes, savedBinds, savedLoops, savedCur := e.varTypes, e.binds, e.loops, e.cur
+	e.varTypes = inferVarTypes(e.s, f)
+	e.cur, e.loops = f, nil
+	e.binds = e.collectBinds(f)
+	defer func() { e.varTypes, e.binds, e.loops, e.cur = savedTypes, savedBinds, savedLoops, savedCur }()
+
 	var res BigOResult
 	if f.python {
 		res = e.pythonBase(f)
@@ -114,9 +139,7 @@ func (e *genericBigO) analyze(f *genericFunc) BigOResult {
 	if res.C.IsConstant() && len(res.Evidence) == 0 {
 		res.Evidence = []string{"no loops or recursion detected → O(1)"}
 	}
-	if len(res.Evidence) > 30 {
-		res.Evidence = res.Evidence[:30]
-	}
+	res.Evidence = capEvidence(res.Evidence, maxEvidence)
 	res.Calls = e.callsOf(f)
 	e.memo[f] = res
 	return res
@@ -141,47 +164,6 @@ func (e *genericBigO) callsOf(f *genericFunc) []string {
 	return out
 }
 
-func (e *genericBigO) resolveCall(name, recv string, from *genericFunc) *genericFunc {
-	if name == "" {
-		return nil
-	}
-	if recv == "" {
-		if f := e.free[name]; f != nil {
-			return f
-		}
-		if from != nil && from.recv != "" {
-			if f := e.methods[from.recv+"."+name]; f != nil {
-				return f
-			}
-		}
-		return nil
-	}
-	switch recv {
-	case "self", "this":
-		if from != nil && from.recv != "" {
-			if f := e.methods[from.recv+"."+name]; f != nil {
-				return f
-			}
-		}
-		return nil
-	case "super":
-		return e.uniqueMethod(name, from)
-	}
-	if f := e.methods[recv+"."+name]; f != nil {
-		return f
-	}
-	if from != nil && recv == from.recv {
-		if f := e.methods[recv+"."+name]; f != nil {
-			return f
-		}
-	}
-	// Qualified free function (e.g. C++ `ns::helper`).
-	if f := e.free[name]; f != nil && (e.fam == famC || e.fam == famRust) {
-		return f
-	}
-	return nil
-}
-
 func (e *genericBigO) uniqueMethod(name string, from *genericFunc) *genericFunc {
 	var found *genericFunc
 	for _, f := range e.methods {
@@ -196,29 +178,36 @@ func (e *genericBigO) uniqueMethod(name string, from *genericFunc) *genericFunc 
 	return found
 }
 
-func (e *genericBigO) isSelfCall(name, recv string, f *genericFunc) bool {
-	if f == nil || name != f.name {
+func (e *genericBigO) isSelfCall(cs genCallSite, f *genericFunc) bool {
+	if f == nil || cs.name != f.name {
 		return false
 	}
-	switch recv {
+	switch cs.recv {
 	case "":
+		if cs.sep != "" {
+			return false // a method of some expression's result
+		}
 		if f.recv != "" {
-			if free := e.free[name]; free != nil && free != f {
+			if free := e.free[cs.name]; free != nil && free != f {
 				return false
 			}
 		}
 		return true
 	case "self", "this":
 		return true
+	case "Self":
+		return f.recv != ""
 	}
-	return recv == f.recv
+	return cs.recv == f.recv
 }
 
 // ---------------- call sites and library costs ----------------
 
 type genCallSite struct {
 	name string
-	recv string
+	recv string // identifier right before the separator, if any
+	// sep is ".", "::" or "->" for a qualified call and "" for a bare one.
+	sep  string
 	tok  int
 	line int
 }
@@ -246,24 +235,245 @@ func callSitesInRange(s *genSource, lo, hi int) []genCallSite {
 				continue
 			}
 		}
-		if genNonCallNames[t.text] || genBlockKeywords[t.text] {
-			continue
-		}
-		recv := ""
-		if i >= 2 {
+		recv, sep := "", ""
+		if i >= 1 {
 			switch s.toks[i-1].text {
 			case ".", "::", "->":
-				if isIdentText(s.toks[i-2].text) {
+				sep = s.toks[i-1].text
+				if i >= 2 && isIdentText(s.toks[i-2].text) {
 					recv = s.toks[i-2].text
 				}
 			}
 		}
-		out = append(out, genCallSite{name: t.text, recv: recv, tok: i, line: t.line})
+		// Block keywords are not calls, but the same word is a method name
+		// after a dot: JS `text.match(...)`, Swift `xs.firstIndex(...)`.
+		if sep == "" && (genNonCallNames[t.text] || genBlockKeywords[t.text]) {
+			continue
+		}
+		out = append(out, genCallSite{name: t.text, recv: recv, sep: sep, tok: i, line: t.line})
 	}
 	return out
 }
 
-func libraryCallCost(fam genFamily, name, recv string) (Complexity, string) {
+// libraryCallCost returns the documented cost of a call for the analyzed
+// language. The token index is needed for calls whose cost depends on the
+// argument, e.g. Python list.insert(0, x).
+func (e *genericBigO) libraryCallCost(cs genCallSite) (Complexity, string) {
+	n := strings.ToLower(cs.name)
+	args := callArgs(e.s, cs.tok)
+	kind := ""
+	if cs.recv != "" {
+		kind = e.varTypes[strings.ToLower(cs.recv)]
+	}
+	switch {
+	case kind != "" && (n == "count" || n == "size" || n == "length" || n == "len"):
+		switch kind {
+		case kindString:
+			return ON(), "grapheme/character scan"
+		default:
+			return O1(), "container length"
+		}
+	case kind != "" && (n == "contains" || n == "has" || n == "includes" ||
+		n == "indexof" || n == "find" || n == "exists" || n == "count"):
+		switch kind {
+		case kindSet, kindMap:
+			return O1(), "hash lookup"
+		case kindSortedSet, kindSortedMap:
+			return OLogN(), "tree lookup"
+		}
+	case kind != "" && n == "entry":
+		switch kind {
+		case kindMap:
+			return O1(), "hash lookup"
+		case kindSortedMap:
+			return OLogN(), "tree lookup"
+		}
+	case kind != "" && (n == "get" || n == "getordinal" || n == "item" || n == "at"):
+		switch kind {
+		case kindMap, kindList, kindArray, kindSet:
+			return O1(), "indexed access"
+		case kindSortedMap:
+			return OLogN(), "tree lookup"
+		case kindLinkedList:
+			return ON(), "linked-list traversal"
+		}
+	case kind != "" && (n == "insert" || n == "emplace" || n == "emplace_back"):
+		switch kind {
+		case kindSet, kindMap:
+			return O1(), "amortized hash update"
+		case kindSortedSet, kindSortedMap:
+			return OLogN(), "tree insertion"
+		case kindList, kindArray, kindDeque, kindLinkedList:
+			return ON(), "element shift"
+		}
+	case kind != "" && (n == "add" || n == "push" || n == "append" ||
+		n == "put" || n == "enqueue" || n == "pushback"):
+		switch kind {
+		case kindSet, kindMap:
+			return O1(), "amortized hash update"
+		case kindSortedSet, kindSortedMap:
+			return OLogN(), "tree insertion"
+		case kindList, kindArray, kindDeque:
+			return O1(), "amortized constant-time append"
+		}
+	case kind != "" && (n == "remove" || n == "delete" || n == "erase"):
+		switch kind {
+		case kindSet, kindMap:
+			return O1(), "hash removal"
+		case kindSortedSet, kindSortedMap:
+			return OLogN(), "tree removal"
+		}
+	}
+	switch e.lang {
+	case "python":
+		switch n {
+		case "insort", "insort_left", "insort_right":
+			return ON(), "sorted insertion shifts the tail"
+		case "insert":
+			return ON(), "list insert shifts the tail"
+		case "pop":
+			if len(args) > 0 {
+				return ON(), "list pop shifts the tail"
+			}
+			return O1(), "pop from end"
+		case "nlargest", "nsmallest":
+			return ON(), "heap selection over n items"
+		case "heapify", "counter", "deque", "defaultdict", "most_common":
+			return ON(), "linear construction"
+		case "heappush", "heappop", "heappushpop", "heapreplace":
+			return OLogN(), "heap operation"
+		case "append", "appendleft", "popleft", "setdefault", "get", "items",
+			"keys", "values", "add", "discard":
+			return O1(), "constant-time collection operation"
+		}
+	case "javascript", "typescript", "javascriptreact", "typescriptreact":
+		switch n {
+		case "get", "set", "has", "add", "delete":
+			if lrecv := strings.ToLower(cs.recv); lrecv != "" {
+				switch lrecv {
+				case "map", "set", "weakmap", "weakset":
+					return O1(), "hash lookup"
+				}
+			}
+			return O1(), "method call"
+		case "push", "pop":
+			return O1(), "amortized constant-time array operation"
+		case "shift", "unshift":
+			return ON(), "array shift moves every element"
+		}
+	case "swift":
+		switch n {
+		case "sorted", "sort":
+			return ONLogN(), "comparison sort"
+		case "firstindex", "lastindex", "index", "removefirst", "removelast",
+			"remove", "insert", "contains", "compactmap", "joined",
+			"hasprefix", "hassuffix", "lowercased", "uppercased":
+			return ON(), "linear scan"
+		case "append", "appendcontentsof":
+			return O1(), "amortized constant-time append"
+		}
+	case "java", "kotlin":
+		switch n {
+		case "sort", "sorted", "sortedby", "sortedwith", "sorteddescending":
+			return ONLogN(), "sort call"
+		case "binarysearch":
+			if len(args) > 0 && len(args[0]) == 1 && isIdentText(args[0][0].text) {
+				if e.varTypes[strings.ToLower(args[0][0].text)] == kindLinkedList {
+					return ON(), "linked-list binary search traverses links"
+				}
+			}
+			return OLogN(), "binary search"
+		case "add", "push", "enqueue":
+			if len(args) > 1 {
+				return ON(), "element shift"
+			}
+			return O1(), "amortized constant-time collection update"
+		case "insert", "remove", "removeat", "delete", "shift", "unshift":
+			return ON(), "element shift"
+		case "get", "getordefault", "put", "containskey":
+			return O1(), "hash lookup"
+		case "contains", "indexof", "tolist", "toset", "toarray", "groupby",
+			"associate", "distinct", "firstornull", "any", "all", "none",
+			"filter", "map", "flatmap", "mapvalues", "sumof", "count",
+			"join", "split", "replace", "substring", "startswith", "endswith":
+			return ON(), "linear scan"
+		case "arrays", "collections":
+			return O1(), "utility namespace"
+		}
+	case "csharp":
+		switch n {
+		case "orderby", "orderbydescending", "thenby", "thenbydescending",
+			"sort":
+			return ONLogN(), "comparison sort"
+		case "binarysearch":
+			return OLogN(), "binary search"
+		case "where", "select", "selectmany", "tolist", "toarray", "todictionary",
+			"tolookup", "groupby", "count", "any", "all", "contains", "aggregate",
+			"sum", "average", "reverse", "distinct", "concat", "skip", "take",
+			"indexof", "find", "findall", "exists", "substring", "split",
+			"replace", "startswith", "endswith", "trim":
+			return ON(), "linear scan"
+		case "add", "push", "enqueue", "pushrange":
+			return O1(), "amortized constant-time collection update"
+		case "insert", "remove", "removeat", "removeall":
+			return ON(), "element shift"
+		case "get", "getvalueordefault", "trygetvalue", "containskey", "addorupdate":
+			return O1(), "hash lookup"
+		}
+	case "rust":
+		switch n {
+		case "chars", "bytes", "lines", "split_whitespace", "split", "insert_str",
+			"replace", "find", "starts_with", "ends_with", "trim", "parse":
+			return ON(), "linear scan"
+		case "len", "is_empty", "capacity":
+			return O1(), "constant-time length"
+		case "entry":
+			if kind == kindSortedMap || kind == kindSortedSet {
+				return OLogN(), "tree lookup"
+			}
+			return O1(), "hash lookup"
+		}
+	case "c", "cpp":
+		switch n {
+		case "push_back", "emplace_back", "pop_back", "reserve":
+			return O1(), "amortized constant-time vector operation"
+		case "insert", "erase", "remove", "remove_if", "rotate":
+			return ON(), "element shift"
+		case "sort", "stable_sort", "partial_sort", "qsort":
+			return ONLogN(), "sort call"
+		case "lower_bound", "upper_bound", "binary_search", "equal_range",
+			"bsearch":
+			return OLogN(), "binary search"
+		case "strlen", "strcpy", "strncpy", "strcat", "strcmp", "strncmp",
+			"memcpy", "memmove", "memset", "accumulate", "find", "count",
+			"for_each", "transform", "copy", "replace":
+			return ON(), "linear scan"
+		case "size", "empty", "begin", "end", "data":
+			return O1(), "container accessor"
+		}
+	case "php":
+		switch n {
+		case "sort", "rsort", "usort", "uasort", "uksort", "ksort", "asort",
+			"arsort":
+			return ONLogN(), "comparison sort"
+		case "in_array", "array_search", "array_unique", "array_merge",
+			"array_filter", "array_map", "array_reduce", "array_slice",
+			"array_splice", "array_keys", "array_values", "array_column",
+			"array_flip", "implode", "explode", "strpos", "strrpos",
+			"substr_count", "str_repeat", "preg_match":
+			return ON(), "linear scan"
+		case "array_key_exists", "isset", "count":
+			return O1(), "constant-time lookup"
+		case "array_push", "array_pop":
+			return O1(), "amortized constant-time array update"
+		case "array_shift", "array_unshift":
+			return ON(), "array shift moves every element"
+		}
+	}
+	return familyCallCost(e.fam, cs.name, cs.recv)
+}
+
+func familyCallCost(fam genFamily, name, recv string) (Complexity, string) {
 	n := strings.ToLower(name)
 	lrecv := strings.ToLower(recv)
 	switch fam {
@@ -313,10 +523,14 @@ func libraryCallCost(fam genFamily, name, recv string) (Complexity, string) {
 		case "binary_search", "binary_search_by", "binary_search_by_key",
 			"partition_point":
 			return OLogN(), "binary search"
-		case "collect", "clone", "contains", "starts_with", "ends_with",
-			"find", "position", "extend", "extend_from_slice", "to_vec",
-			"to_owned", "retain", "drain":
+		case "collect", "contains", "starts_with", "ends_with",
+			"find", "position", "extend", "extend_from_slice",
+			"retain", "drain", "fold", "for_each", "any", "all",
+			"sum", "zip", "enumerate", "take", "skip", "chunks",
+			"windows", "map", "filter", "iter", "into_iter":
 			return ON(), "linear scan"
+		case "remove", "insert":
+			return ON(), "element shift"
 		}
 	case famC, famJava:
 		switch n {
@@ -337,6 +551,13 @@ func libraryCallCost(fam genFamily, name, recv string) (Complexity, string) {
 }
 
 // ---------------- Python ----------------
+
+// iterationCallbacks are methods whose argument is invoked once per element.
+var iterationCallbacks = map[string]bool{
+	"foreach": true, "for_each": true, "map": true, "filter": true, "reduce": true,
+	"reduceright": true, "some": true, "every": true, "find": true,
+	"findindex": true, "flatmap": true,
+}
 
 // treeChildProps names node properties whose traversal visits each node once.
 // Iterating one of them inside a recursive function is a tree/graph descent,
@@ -408,32 +629,132 @@ func (e *genericBigO) pythonBase(f *genericFunc) BigOResult {
 		if nested(cs.line) {
 			continue
 		}
-		if e.isSelfCall(cs.name, cs.recv, f) {
+		if e.isSelfCall(cs, f) {
 			continue
 		}
-		var cost Complexity
-		var label string
-		if callee := e.resolveCall(cs.name, cs.recv, f); callee != nil && callee != f {
-			r := e.analyze(callee)
-			cost = r.C
-			if !cost.IsConstant() {
-				res.Evidence = append(res.Evidence,
-					fmt.Sprintf("calls %s() at line %d → %s", cs.name, cs.line, cost))
-			}
-		} else {
-			cost, label = libraryCallCost(famPython, cs.name, cs.recv)
-			if label != "" {
-				res.Evidence = append(res.Evidence,
-					fmt.Sprintf("%s at line %d → %s", label, cs.line, cost))
+		cost, ev := e.callCost(cs, f, e.siteLibraryCost)
+		res.Evidence = append(res.Evidence, ev...)
+		root := ""
+		if cs.sep != "" {
+			if start := e.chainStart(cs.tok-2, f.bodyLo); start >= 0 && isIdentText(e.s.toks[start].text) {
+				root = e.s.toks[start].text
 			}
 		}
-		prod := pyLineProduct(loops, cs.line)
-		if c, ok := comp[cs.line]; ok {
-			prod = prod.Mul(c)
-		}
+		prod := pyLineProduct(loops, cs.line).Mul(e.pyComprehensionProduct(cs.tok, root, f))
 		res.C = res.C.Max(cost.Mul(prod))
 	}
+	e.pythonLinearCopies(f, loops, &res)
 	return res
+}
+
+// pyComprehensionProduct is how often the comprehensions around tok run it.
+// The element expression runs once per combination of all `for` clauses, a
+// clause's iterable once per item of the clauses before it, and the first
+// iterable once: `sorted(x for x in xs)` and `[f(x) for x in g(xs)]` call
+// sorted and g once but f per item. A method of the clause's own item
+// (root, as in `line.split()` for `line in text.splitlines()`) works on that
+// item's share of the data, so over all items it is one pass and the clause
+// does not multiply it.
+func (e *genericBigO) pyComprehensionProduct(tok int, root string, f *genericFunc) Complexity {
+	toks := e.s.toks
+	c := O1()
+	for open := f.bodyLo; open < tok && open <= f.bodyHi; open++ {
+		switch toks[open].text {
+		case "[", "(", "{":
+		default:
+			continue
+		}
+		close := e.s.match[open]
+		if close < tok {
+			continue
+		}
+		// Top-level `for` keywords, and every clause boundary (`for`, `if`).
+		var fors, cuts []int
+		for k := open + 1; k < close; k++ {
+			switch toks[k].text {
+			case "(", "[", "{":
+				if m := e.s.match[k]; m > k && m < close {
+					k = m
+				}
+			case "for":
+				fors = append(fors, k)
+				cuts = append(cuts, k)
+			case "if":
+				if len(fors) > 0 {
+					cuts = append(cuts, k)
+				}
+			}
+		}
+		if len(fors) == 0 {
+			continue // a plain bracket, not a comprehension
+		}
+		cuts = append(cuts, close)
+		for _, p := range fors {
+			end := close
+			for _, cut := range cuts {
+				if cut > p {
+					end = cut
+					break
+				}
+			}
+			// tok runs per item of this clause when it sits in the element
+			// expression or after the clause's iterable.
+			if tok > fors[0] && end > tok {
+				continue
+			}
+			owned := false
+			for k := p + 1; k < end && toks[k].text != "in"; k++ {
+				owned = owned || (root != "" && toks[k].text == root)
+			}
+			if !owned {
+				c = c.Mul(ON())
+			}
+		}
+	}
+	return c
+}
+
+// pythonLinearCopies charges slicing with an omitted bound and string
+// concatenation inside loops; both copy the remaining/accumulated characters.
+func (e *genericBigO) pythonLinearCopies(f *genericFunc, loops []pyLoop, res *BigOResult) {
+	for i := f.bodyLo; i <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.pythonNestedLine(f, e.s.toks[i].line) {
+			continue
+		}
+		line := e.s.toks[i].line
+		prod := pyLineProduct(loops, line)
+		if prod.IsConstant() {
+			continue
+		}
+		switch e.s.toks[i].text {
+		case "+=":
+			if i-1 >= f.bodyLo && isIdentText(e.s.toks[i-1].text) &&
+				e.varTypes[strings.ToLower(e.s.toks[i-1].text)] == kindString {
+				res.C = res.C.Max(ON().Mul(prod))
+				res.Evidence = append(res.Evidence,
+					fmt.Sprintf("string concatenation copies the prefix at line %d → %s", line, ON().Mul(prod)))
+			}
+		case "=":
+			if i-1 >= f.bodyLo && isIdentText(e.s.toks[i-1].text) {
+				n := e.s.toks[i-1].text
+				if e.varTypes[strings.ToLower(n)] == kindString && i+2 <= f.bodyHi &&
+					e.s.toks[i+1].text == n && e.s.toks[i+2].text == "+" {
+					res.C = res.C.Max(ON().Mul(prod))
+					res.Evidence = append(res.Evidence,
+						fmt.Sprintf("string concatenation copies the prefix at line %d → %s", line, ON().Mul(prod)))
+				}
+			}
+		case "[":
+			if m := e.s.match[i]; m > i && m <= f.bodyHi {
+				if topLevelToken(e.s.toks, i+1, m, ":") >= 0 &&
+					(e.s.toks[i+1].text == ":" || e.s.toks[m-1].text == ":") {
+					res.C = res.C.Max(ON().Mul(prod))
+					res.Evidence = append(res.Evidence,
+						fmt.Sprintf("open-ended slice copies the tail at line %d → %s", line, ON().Mul(prod)))
+				}
+			}
+		}
+	}
 }
 
 func (e *genericBigO) pyLoops(f *genericFunc) []pyLoop {
@@ -655,11 +976,38 @@ type braceLoop struct {
 	depth  int
 	bodyLo int
 	bodyHi int
-	kind   string
+	// hdrPer lists header token ranges evaluated once per iteration (a `for`
+	// condition/post or a `while` condition), so calls there multiply the
+	// loop factor even though they sit outside the body.
+	hdrPer []genRange
+	// vars are the induction variables declared in the loop header.
+	vars map[string]bool
+	kind string
 	// tree marks loops iterating a node's children (`for (c of node.children)`,
 	// `node.children.forEach(...)`). A recursive call inside such a loop is a
 	// tree traversal, not an O(n) rescan per recursive frame.
 	tree bool
+	// owners are the names bound per iteration (the loop pattern, closure
+	// parameters, values popped off a worklist or computed from those) and
+	// counters the variables the body steps (`top -= 1`); keys say what the
+	// loop iterates is reached through and overlap marks `windows(k)`
+	// elements, which share items. See generic_amortize.go.
+	owners, counters []string
+	keys             dataKeys
+	overlap          bool
+	// kw is the loop keyword (for, foreach, while, do, loop) or "callback";
+	// hdrLo..hdrHi is the header, -1 when there is none.
+	kw           string
+	hdrLo, hdrHi int
+	// amortized: an enclosing loop hands this one a part of the data per
+	// iteration, so cum is below the plain product of the factors.
+	amortized bool
+	// pats are the names the loop binds per item (a Rust `for` pattern or
+	// the closure's parameters) and srcLo..srcHi the expression it iterates;
+	// elemArgs says which closure parameters receive an item (-1: all).
+	pats         []pattern
+	elemArgs     []int
+	srcLo, srcHi int
 }
 
 func (e *genericBigO) braceBase(f *genericFunc) BigOResult {
@@ -668,8 +1016,14 @@ func (e *genericBigO) braceBase(f *genericFunc) BigOResult {
 		return res
 	}
 	loops := e.braceLoops(f)
+	e.loops = loops
 	for _, lp := range loops {
 		res.C = res.C.Max(lp.cum)
+		if lp.amortized {
+			res.Evidence = append(res.Evidence,
+				fmt.Sprintf("loop at line %d walks the enclosing iteration's own part of the data (the parts add up to one pass) → %s", lp.line, lp.cum))
+			continue
+		}
 		if lp.kind == "callback" {
 			if lp.depth > 0 {
 				res.Evidence = append(res.Evidence,
@@ -696,43 +1050,262 @@ func (e *genericBigO) braceBase(f *genericFunc) BigOResult {
 		}
 	}
 	sites := callSitesInRange(e.s, f.bodyLo, f.bodyHi)
+	closures := e.localClosures(f)
 	for _, cs := range sites {
 		if e.insideNestedBrace(f, cs.tok) {
 			continue
 		}
-		if e.isSelfCall(cs.name, cs.recv, f) {
+		if e.isSelfCall(cs, f) {
 			continue
 		}
 		var cost Complexity
-		var label string
-		if callee := e.resolveCall(cs.name, cs.recv, f); callee != nil && callee != f {
-			r := e.analyze(callee)
-			cost = r.C
+		if _, isClosure := closures[cs.name]; isClosure && cs.sep == "" {
+			cost = e.closureCost(f, loops, closures, cs.name, map[string]bool{})
 			if !cost.IsConstant() {
 				res.Evidence = append(res.Evidence,
-					fmt.Sprintf("calls %s() at line %d → %s", cs.name, cs.line, cost))
+					fmt.Sprintf("calls closure %s() at line %d → %s", cs.name, cs.line, cost))
 			}
 		} else {
-			cost, label = libraryCallCost(e.fam, cs.name, cs.recv)
-			if label != "" {
-				res.Evidence = append(res.Evidence,
-					fmt.Sprintf("%s at line %d → %s", label, cs.line, cost))
-			}
+			var ev []string
+			cost, ev = e.callCost(cs, f, e.siteLibraryCost)
+			res.Evidence = append(res.Evidence, ev...)
 		}
-		prod := braceContainerProduct(loops, cs.tok)
+		prod := e.callProduct(loops, cs.tok, f.bodyLo, nil, cost.NPow > 0)
 		res.C = res.C.Max(cost.Mul(prod))
 	}
+	e.spreadAndConstructorCosts(f, loops, &res)
+	e.stringAccumulationCosts(f, loops, &res)
+	e.trailingClosureCosts(f, loops, &res)
+	e.indexedAccessCosts(f, loops, &res)
+	e.swiftStringPropertyCosts(f, loops, &res)
+	e.rustMacroCosts(f, loops, &res)
 	return res
+}
+
+// rustMacroCosts charges format!/write! expansion, which allocates and copies
+// the rendered string; inside a loop accumulating output that is quadratic.
+func (e *genericBigO) rustMacroCosts(f *genericFunc, loops []braceLoop, res *BigOResult) {
+	if e.lang != "rust" {
+		return
+	}
+	for i := f.bodyLo; i+1 <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.insideNestedBrace(f, i) {
+			continue
+		}
+		if e.s.toks[i].text != "format" || e.s.toks[i+1].text != "!" {
+			continue
+		}
+		prod := braceContainerProduct(loops, i)
+		res.C = res.C.Max(ON().Mul(prod))
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("format! renders a new string at line %d → %s", e.s.toks[i].line, ON().Mul(prod)))
+	}
+}
+
+// indexedAccessCosts charges map lookups written as `m[key]`; hash maps are
+// O(1) average and tree maps O(log n).
+func (e *genericBigO) indexedAccessCosts(f *genericFunc, loops []braceLoop, res *BigOResult) {
+	for i := f.bodyLo; i+1 <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.insideNestedBrace(f, i) || !isIdentText(e.s.toks[i].text) ||
+			e.s.toks[i+1].text != "[" {
+			continue
+		}
+		kind := e.varTypes[strings.ToLower(e.s.toks[i].text)]
+		var cost Complexity
+		var label string
+		switch kind {
+		case kindMap:
+			cost, label = O1(), "hash lookup"
+		case kindSortedMap:
+			cost, label = OLogN(), "tree lookup"
+		default:
+			continue
+		}
+		prod := braceContainerProduct(loops, i)
+		res.C = res.C.Max(cost.Mul(prod))
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("%s at line %d → %s", label, e.s.toks[i].line, cost.Mul(prod)))
+	}
+}
+
+// swiftStringPropertyCosts charges String.count and similar property reads.
+// Swift strings are BidirectionalCollections, so count walks grapheme
+// clusters; Array.count is O(1) and is not charged.
+func (e *genericBigO) swiftStringPropertyCosts(f *genericFunc, loops []braceLoop, res *BigOResult) {
+	if e.lang != "swift" {
+		return
+	}
+	for i := f.bodyLo; i+2 <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.insideNestedBrace(f, i) || !isIdentText(e.s.toks[i].text) ||
+			e.s.toks[i+1].text != "." {
+			continue
+		}
+		name := strings.ToLower(e.s.toks[i+2].text)
+		if name != "count" && name != "startindex" && name != "endindex" && name != "index" {
+			continue
+		}
+		if e.varTypes[strings.ToLower(e.s.toks[i].text)] != kindString {
+			continue
+		}
+		prod := braceContainerProduct(loops, i)
+		res.C = res.C.Max(ON().Mul(prod))
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("String.%s walks graphemes at line %d → %s", name, e.s.toks[i].line, ON().Mul(prod)))
+	}
+}
+
+// trailingClosureCosts handles Kotlin/Swift/Rust calls whose last argument is a
+// closure: `xs.map { ... }`, `xs.sorted { ... }`, `.firstIndex { ... }`. The
+// call itself has the documented cost of the library method; the closure body
+// is charged separately when it contains loops.
+func (e *genericBigO) trailingClosureCosts(f *genericFunc, loops []braceLoop, res *BigOResult) {
+	for i := f.bodyLo; i+1 <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.insideNestedBrace(f, i) {
+			continue
+		}
+		if !isIdentText(e.s.toks[i].text) || i < 1 || e.s.toks[i-1].text != "." ||
+			e.s.toks[i+1].text != "{" {
+			continue
+		}
+		name := strings.ToLower(e.s.toks[i].text)
+		if iterationCallbacks[name] {
+			continue // already modeled as a callback loop
+		}
+		cost, label := e.trailingClosureCost(name)
+		if label == "" {
+			continue
+		}
+		prod := braceContainerProduct(loops, i)
+		res.C = res.C.Max(cost.Mul(prod))
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("%s at line %d → %s", label, e.s.toks[i].line, cost.Mul(prod)))
+	}
+}
+
+func (e *genericBigO) trailingClosureCost(name string) (Complexity, string) {
+	switch e.lang {
+	case "swift", "kotlin":
+		switch name {
+		case "sorted", "sortedby", "sortedwith", "sorteddescending", "sortedbydescending":
+			return ONLogN(), "comparison sort"
+		case "firstindex", "lastindex", "contains", "any", "all", "none",
+			"firstornull", "associateby", "groupby", "associate", "map",
+			"filter", "compactmap", "flatmap", "foreach", "reduce":
+			return ON(), "linear scan"
+		}
+	case "rust":
+		switch name {
+		case "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key":
+			return ONLogN(), "comparison sort"
+		case "map", "filter", "fold", "for_each", "any", "all", "position",
+			"find", "collect", "sum", "count", "zip", "enumerate",
+			"take", "skip", "chunks", "windows":
+			return ON(), "linear scan"
+		}
+	}
+	return O1(), ""
+}
+
+// stringAccumulationCosts charges `s += x` / `s = s + x` on a string-typed
+// local inside a loop. Immutable strings copy the accumulated prefix, so the
+// loop becomes quadratic; StringBuilder/List append stays amortized linear.
+func (e *genericBigO) stringAccumulationCosts(f *genericFunc, loops []braceLoop, res *BigOResult) {
+	for i := f.bodyLo; i <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.insideNestedBrace(f, i) {
+			continue
+		}
+		name := ""
+		switch e.s.toks[i].text {
+		case "+=":
+			if i-1 >= f.bodyLo && isIdentText(e.s.toks[i-1].text) {
+				name = e.s.toks[i-1].text
+			}
+		case "=":
+			if i-1 >= f.bodyLo && isIdentText(e.s.toks[i-1].text) {
+				n := e.s.toks[i-1].text
+				if i+2 <= f.bodyHi && e.s.toks[i+1].text == n && e.s.toks[i+2].text == "+" {
+					name = n
+				}
+			}
+		}
+		if name == "" || e.varTypes[strings.ToLower(name)] != kindString {
+			continue
+		}
+		prod := braceContainerProduct(loops, i)
+		if prod.IsConstant() {
+			continue
+		}
+		res.C = res.C.Max(ON().Mul(prod))
+		res.Evidence = append(res.Evidence,
+			fmt.Sprintf("string concatenation copies the prefix at line %d → %s", e.s.toks[i].line, ON().Mul(prod)))
+	}
+}
+
+// spreadAndConstructorCosts charges copying constructors (`[...xs]`,
+// `new Set(xs)`, `Set(xs)`) at O(n) times any enclosing loop factor. Spread
+// inside a loop copies the accumulated collection every iteration.
+func (e *genericBigO) spreadAndConstructorCosts(f *genericFunc, loops []braceLoop, res *BigOResult) {
+	for i := f.bodyLo; i <= f.bodyHi && i < len(e.s.toks); i++ {
+		if e.insideNestedBrace(f, i) {
+			continue
+		}
+		t := e.s.toks[i]
+		switch t.text {
+		case "...":
+			// The spread operand is copied; a function call such as f(...xs)
+			// also copies each argument.
+			if i+1 <= f.bodyHi && (isIdentText(e.s.toks[i+1].text) || e.s.toks[i+1].text == "[") {
+				prod := braceContainerProduct(loops, i)
+				res.C = res.C.Max(ON().Mul(prod))
+				res.Evidence = append(res.Evidence,
+					fmt.Sprintf("spread copy at line %d → %s", t.line, ON().Mul(prod)))
+			}
+		case "new":
+			if i+1 > f.bodyHi || !isIdentText(e.s.toks[i+1].text) {
+				continue
+			}
+			name := strings.ToLower(e.s.toks[i+1].text)
+			if !collectionConstructor(name) {
+				continue
+			}
+			open := i + 2
+			for open <= f.bodyHi && e.s.toks[open].text != "(" {
+				if e.s.toks[open].text == ";" || e.s.toks[open].text == "{" {
+					open = -1
+					break
+				}
+				open++
+			}
+			if open < 0 || open > f.bodyHi {
+				continue
+			}
+			close := e.s.match[open]
+			if close <= open+1 {
+				continue // no-argument constructor allocates an empty collection
+			}
+			prod := braceContainerProduct(loops, i)
+			res.C = res.C.Max(ON().Mul(prod))
+			res.Evidence = append(res.Evidence,
+				fmt.Sprintf("copying %s constructor at line %d → %s", name, t.line, ON().Mul(prod)))
+		}
+	}
+}
+
+func collectionConstructor(name string) bool {
+	switch name {
+	case "set", "map", "weakmap", "weakset", "array", "list", "hashset",
+		"dictionary", "sortedset", "sorteddictionary", "arraylist",
+		"linkedlist", "hashmap", "treemap", "vector", "deque", "queue",
+		"stack", "bytearray", "stringbuilder":
+		return true
+	}
+	return false
 }
 
 func (e *genericBigO) braceLoops(f *genericFunc) []braceLoop {
 	var loops []braceLoop
 	skipWhile := make(map[int]bool)
-	iteration := map[string]bool{
-		"foreach": true, "for_each": true, "map": true, "filter": true, "reduce": true,
-		"reduceright": true, "some": true, "every": true, "find": true,
-		"findindex": true, "flatmap": true,
-	}
+	iteration := iterationCallbacks
 	for i := f.bodyLo; i <= f.bodyHi && i < len(e.s.toks); i++ {
 		if e.insideNestedBrace(f, i) {
 			continue
@@ -740,13 +1313,17 @@ func (e *genericBigO) braceLoops(f *genericFunc) []braceLoop {
 		t := e.s.toks[i].text
 		if t == "do" {
 			bodyLo, bodyHi := e.s.blockBody(i+1, f.bodyHi)
-			lp := braceLoop{line: e.s.toks[i].line, factor: ON(), bodyLo: bodyLo, bodyHi: bodyHi}
+			lp := braceLoop{line: e.s.toks[i].line, factor: ON(), bodyLo: bodyLo, bodyHi: bodyHi,
+				kw: "do", hdrLo: -1, hdrHi: -1}
 			// The trailing `while (...) ;` carries the loop condition.
 			whileIdx := bodyHi + 1
 			if whileIdx < len(e.s.toks) && e.s.toks[whileIdx].text == "}" {
 				whileIdx++
 			}
 			if whileIdx < len(e.s.toks) && e.s.toks[whileIdx].text == "while" {
+				if cLo, cHi, _, ok := e.loopParts(whileIdx, f.bodyHi); ok && cLo >= 0 {
+					lp.hdrPer = append(lp.hdrPer, genRange{lo: cLo, hi: cHi})
+				}
 				if _, cLo, cHi, ok := e.loopParts(whileIdx, f.bodyHi); ok &&
 					loopHasLog(e.s, bodyLo, bodyHi, cLo, cHi) {
 					lp.factor = OLogN()
@@ -764,10 +1341,11 @@ func (e *genericBigO) braceLoops(f *genericFunc) []braceLoop {
 			bodyLo, bodyHi := e.s.blockBody(i+1, f.bodyHi)
 			loops = append(loops, braceLoop{
 				line: e.s.toks[i].line, factor: ON(), bodyLo: bodyLo, bodyHi: bodyHi,
+				kw: "loop", hdrLo: -1, hdrHi: -1,
 			})
 			continue
 		}
-		if t == "for" || t == "while" {
+		if t == "for" || t == "while" || t == "foreach" {
 			if t == "while" && skipWhile[i] {
 				continue
 			}
@@ -776,12 +1354,33 @@ func (e *genericBigO) braceLoops(f *genericFunc) []braceLoop {
 				continue
 			}
 			bodyLo, bodyHi := e.s.blockBody(bodyStart, f.bodyHi)
-			lp := braceLoop{line: e.s.toks[i].line, bodyLo: bodyLo, bodyHi: bodyHi}
+			lp := braceLoop{line: e.s.toks[i].line, bodyLo: bodyLo, bodyHi: bodyHi,
+				kw: t, hdrLo: hdrLo, hdrHi: hdrHi, srcLo: -1, srcHi: -1}
 			if hdrLo >= 0 && hdrHi >= hdrLo && hdrHi < len(e.s.toks) {
+				lp.vars = loopInitVars(e.s.toks[hdrLo : hdrHi+1])
 				lp.tree = treeIterableTokens(e.s.toks[hdrLo : hdrHi+1])
+				if e.fam == famRust && t == "for" {
+					e.rustForBinding(&lp, hdrLo, hdrHi)
+				}
+				switch t {
+				case "while":
+					lp.hdrPer = append(lp.hdrPer, genRange{lo: hdrLo, hi: hdrHi})
+				case "for":
+					var semis []int
+					for k := hdrLo; k <= hdrHi; k++ {
+						if e.s.toks[k].text == ";" {
+							semis = append(semis, k)
+						}
+					}
+					if len(semis) >= 2 {
+						lp.hdrPer = append(lp.hdrPer,
+							genRange{lo: semis[0] + 1, hi: semis[1] - 1},
+							genRange{lo: semis[1] + 1, hi: hdrHi})
+					}
+				}
 			}
-			if t == "for" {
-				if forConstantBound(e.s.toks[hdrLo : hdrHi+1]) {
+			if t == "for" || t == "foreach" {
+				if forConstantBound(e.s.toks[hdrLo:hdrHi+1], enclosingLoopVars(loops, i)) {
 					lp.factor = O1()
 				} else if loopHasLog(e.s, bodyLo, bodyHi, hdrLo, hdrHi) {
 					lp.factor = OLogN()
@@ -798,8 +1397,20 @@ func (e *genericBigO) braceLoops(f *genericFunc) []braceLoop {
 			loops = append(loops, lp)
 			continue
 		}
+		// Rust iterator adapters and collection methods that call a closure
+		// per element: `.iter().map(|x| ...)`, `.any(|x| ...)`, `.retain(...)`.
+		if e.fam == famRust && isIdentText(t) && i >= 1 && e.s.toks[i-1].text == "." &&
+			i+1 <= f.bodyHi && e.s.toks[i+1].text == "(" {
+			if lp, ok := e.rustCallbackLoop(i, f.bodyLo, f.bodyHi); ok {
+				loops = append(loops, lp)
+			}
+			continue
+		}
 		// Iteration callbacks: .map(x => ...), .forEach(function () {...}).
-		if isIdentText(t) && i+1 <= f.bodyHi && e.s.toks[i+1].text == "(" &&
+		// Only JavaScript/TypeScript uses array-method callbacks; in other
+		// languages `.find(`, `.filter(` and friends are ordinary calls with
+		// their own documented cost (C++ map::find is O(log n), not a loop).
+		if e.fam == famJS && isIdentText(t) && i+1 <= f.bodyHi && e.s.toks[i+1].text == "(" &&
 			i >= 1 && e.s.toks[i-1].text == "." {
 			name := strings.ToLower(t)
 			if iteration[name] {
@@ -813,25 +1424,52 @@ func (e *genericBigO) braceLoops(f *genericFunc) []braceLoop {
 					// `node.children.forEach(...)`: the iterated collection is
 					// the member immediately before the callback method.
 					tree: i >= 3 && e.s.toks[i-3].text == "." && isTreeChildProp(e.s.toks[i-2].text),
+					kw:   "callback", hdrLo: -1, hdrHi: -1, srcLo: -1, srcHi: -1,
+					owners: e.arrowParams(i+2, close-1),
+					keys:   e.rustChainOf(i, f.bodyLo).keys,
+				})
+			}
+			continue
+		}
+		// Trailing-lambda callbacks: Kotlin/Swift `xs.map { ... }`,
+		// `xs.filter { ... }`.
+		if isIdentText(t) && i >= 1 && e.s.toks[i-1].text == "." &&
+			i+1 <= f.bodyHi && e.s.toks[i+1].text == "{" {
+			name := strings.ToLower(t)
+			if iteration[name] {
+				bodyLo, bodyHi := e.s.blockBody(i+1, f.bodyHi)
+				loops = append(loops, braceLoop{
+					line: e.s.toks[i].line, factor: ON(), kind: "callback",
+					bodyLo: bodyLo, bodyHi: bodyHi,
+					tree: i >= 3 && e.s.toks[i-3].text == "." && isTreeChildProp(e.s.toks[i-2].text),
+					kw:   "callback", hdrLo: -1, hdrHi: -1, srcLo: -1, srcHi: -1,
+					owners: e.lambdaParams(bodyLo, bodyHi),
+					keys:   e.rustChainOf(i, f.bodyLo).keys,
 				})
 			}
 		}
 	}
 	for i := range loops {
-		depth := 0
-		cum := loops[i].factor
+		e.partition(&loops[i])
+	}
+	for i := range loops {
+		var outer []*braceLoop
 		for j := range loops {
 			if i == j {
 				continue
 			}
 			if loops[j].bodyLo <= loops[i].bodyLo && loops[i].bodyHi <= loops[j].bodyHi &&
 				(loops[j].bodyHi-loops[j].bodyLo) > (loops[i].bodyHi-loops[i].bodyLo) {
-				depth++
-				cum = cum.Mul(loops[j].factor)
+				outer = append(outer, &loops[j])
 			}
 		}
-		loops[i].depth = depth
-		loops[i].cum = cum
+		loops[i].depth = len(outer)
+		loops[i].cum = loops[i].factor.Mul(factorChain(outer, loops[i].keys, loops[i].factor.NPow > 0))
+		full := loops[i].factor
+		for _, lp := range outer {
+			full = full.Mul(lp.factor)
+		}
+		loops[i].amortized = loops[i].cum != full
 	}
 	sort.SliceStable(loops, func(i, j int) bool {
 		if loops[i].line != loops[j].line {
@@ -850,6 +1488,20 @@ func (e *genericBigO) loopParts(kw, limit int) (int, int, int, bool) {
 		close := e.s.match[kw+1]
 		if close < 0 {
 			return kw + 1, limit, limit + 1, false
+		}
+		// `for (k, v) in xs {`, Rust/Swift/Kotlin pattern-in-header.
+		if close+1 <= limit {
+			switch e.s.toks[close+1].text {
+			case "in", "of", ":":
+				for j := close + 2; j <= limit; j++ {
+					if e.s.toks[j].text == "{" {
+						return kw + 1, j - 1, j, true
+					}
+					if e.s.toks[j].text == ";" {
+						break
+					}
+				}
+			}
 		}
 		return kw + 2, close - 1, close + 1, true
 	}
@@ -899,6 +1551,13 @@ func braceContainerProduct(loops []braceLoop, tok int) Complexity {
 	for _, lp := range loops {
 		if lp.bodyLo <= tok && tok <= lp.bodyHi {
 			c = c.Mul(lp.factor)
+			continue
+		}
+		for _, r := range lp.hdrPer {
+			if r.lo <= tok && tok <= r.hi {
+				c = c.Mul(lp.factor)
+				break
+			}
 		}
 	}
 	return c
@@ -932,7 +1591,7 @@ func (e *genericBigO) insideNestedBrace(f *genericFunc, tok int) bool {
 	return false
 }
 
-func forConstantBound(hdr []genToken) bool {
+func forConstantBound(hdr []genToken, outerVars map[string]bool) bool {
 	if len(hdr) == 0 {
 		return false
 	}
@@ -945,29 +1604,48 @@ func forConstantBound(hdr []genToken) bool {
 	}
 	if len(semis) >= 2 {
 		cond := hdr[semis[0]+1 : semis[1]]
-		cmp := -1
-		for i, t := range cond {
-			switch t.text {
-			case "<", "<=", ">", ">=", "!=", "==":
-				cmp = i
+		own := firstLoopVar(hdr)
+		// Split on &&/|| and test each comparison; `k < 5 && ...` is a bounded
+		// loop even when the rest of the condition mentions the input.
+		for segLo := 0; segLo < len(cond); {
+			segHi := segLo
+			for segHi < len(cond) && cond[segHi].text != "&&" && cond[segHi].text != "||" {
+				segHi++
 			}
-		}
-		if cmp >= 0 {
-			left := cond[:cmp]
-			right := cond[cmp+1:]
-			if simpleInt(left) || simpleInt(right) {
-				return true
+			seg := cond[segLo:segHi]
+			cmp := -1
+			for i, t := range seg {
+				switch t.text {
+				case "<", "<=", ">", ">=", "!=", "==":
+					cmp = i
+				}
 			}
+			if cmp >= 0 {
+				left, right := seg[:cmp], seg[cmp+1:]
+				if simpleInt(left) || simpleInt(right) ||
+					relativeConst(left, own, outerVars) || relativeConst(right, own, outerVars) {
+					return true
+				}
+			}
+			segLo = segHi + 1
 		}
 	}
-	// Rust range literal.
+	// Range literal: Rust/Swift `0..<10` (tokenized as `..` `<`), `0..=10`,
+	// Kotlin `0 until 10` / `10 downTo 0`.
 	for i, t := range hdr {
 		if t.text == ".." || t.text == "..=" {
 			rest := hdr[i+1:]
+			if len(rest) > 0 && rest[0].text == "<" {
+				rest = rest[1:]
+			}
 			if simpleInt(rest) {
 				return true
 			}
 			break
+		}
+		if (t.text == "until" || t.text == "downTo" || t.text == "step") && i >= 1 && i+1 < len(hdr) &&
+			isIntText(hdr[i-1].text) && isIntText(hdr[i+1].text) {
+			return true
 		}
 	}
 	// JS for-of over a small literal array.
@@ -998,8 +1676,147 @@ func forConstantBound(hdr []genToken) bool {
 	return false
 }
 
+var (
+	paramGenericRe = regexp.MustCompile(`([A-Za-z_]\w*(?:::\w+)?)\s*<[^;{}()]*?>\s*&?\s*([A-Za-z_]\w*)\s*[,)]`)
+	paramArrayRe   = regexp.MustCompile(`([A-Za-z_]\w*)\s*\[\s*\]\s*([A-Za-z_]\w*)\s*[,)]`)
+	paramColonRe   = regexp.MustCompile(`([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)\s*[,)]`)
+	paramSwiftArr  = regexp.MustCompile(`([A-Za-z_]\w*)\s*:\s*\[\s*([A-Za-z_]\w*)`)
+	paramSwiftDic  = regexp.MustCompile(`([A-Za-z_]\w*)\s*:\s*\[\s*([A-Za-z_]\w*)\s*:`)
+)
+
+// inferParamKinds derives container/string kinds from parameter annotations in
+// a function signature. This is what lets `TreeMap<...> byId` make get() a
+// tree lookup and `LinkedList<T> xs` make get() a linear traversal.
+func inferParamKinds(sig, lang string) map[string]string {
+	out := make(map[string]string)
+	add := func(name, typ string) {
+		if name == "" || typ == "" {
+			return
+		}
+		if k := containerKindFor(lang, typ); k != "" {
+			out[strings.ToLower(name)] = k
+			return
+		}
+		if isStringTypeName(typ) {
+			out[strings.ToLower(name)] = kindString
+		}
+	}
+	for _, re := range []*regexp.Regexp{paramGenericRe, paramArrayRe} {
+		for _, m := range re.FindAllStringSubmatch(sig, -1) {
+			if len(m) < 3 {
+				continue
+			}
+			if re == paramArrayRe {
+				out[strings.ToLower(m[2])] = kindArray
+				continue
+			}
+			add(m[2], m[1])
+		}
+	}
+	for _, m := range paramSwiftDic.FindAllStringSubmatch(sig, -1) {
+		if len(m) >= 3 {
+			out[strings.ToLower(m[1])] = kindMap
+		}
+	}
+	for _, m := range paramSwiftArr.FindAllStringSubmatch(sig, -1) {
+		if len(m) >= 3 {
+			out[strings.ToLower(m[1])] = kindArray
+		}
+	}
+	for _, m := range paramColonRe.FindAllStringSubmatch(sig, -1) {
+		if len(m) >= 3 {
+			add(m[1], m[2])
+		}
+	}
+	return out
+}
+
+// firstLoopVar returns the first induction variable declared in a loop header.
+func firstLoopVar(hdr []genToken) string {
+	for i := 0; i+1 < len(hdr); i++ {
+		if !isIdentText(hdr[i].text) {
+			continue
+		}
+		switch hdr[i+1].text {
+		case "=", ":=", "in", ":":
+			return hdr[i].text
+		}
+	}
+	return ""
+}
+
+// loopInitVars collects induction variables declared in a loop header.
+func loopInitVars(hdr []genToken) map[string]bool {
+	out := make(map[string]bool)
+	for i := 0; i+1 < len(hdr); i++ {
+		if !isIdentText(hdr[i].text) {
+			continue
+		}
+		switch hdr[i+1].text {
+		case "=", ":=", "in", ":":
+			out[hdr[i].text] = true
+		}
+	}
+	return out
+}
+
+// enclosingLoopVars collects induction variables of loops that contain tok.
+func enclosingLoopVars(loops []braceLoop, tok int) map[string]bool {
+	out := make(map[string]bool)
+	for _, lp := range loops {
+		if lp.bodyLo <= tok && tok <= lp.bodyHi {
+			for v := range lp.vars {
+				out[v] = true
+			}
+		}
+	}
+	return out
+}
+
+// relativeConst reports whether ts is `outerVar +/- constant` for an enclosing
+// loop variable, i.e. a fixed-size window rather than a full scan.
+func relativeConst(ts []genToken, own string, outer map[string]bool) bool {
+	if len(ts) != 3 || (ts[1].text != "+" && ts[1].text != "-") {
+		return false
+	}
+	if isIdentText(ts[0].text) && isIntText(ts[2].text) {
+		return outer[ts[0].text] && ts[0].text != own
+	}
+	if isIntText(ts[0].text) && ts[1].text == "+" && isIdentText(ts[2].text) {
+		return outer[ts[2].text] && ts[2].text != own
+	}
+	return false
+}
+
+func hasIntLiteral(ts []genToken, n int) bool {
+	for _, t := range ts {
+		if isIntText(t.text) && t.text == fmt.Sprintf("%d", n) {
+			return true
+		}
+	}
+	return false
+}
+
 func simpleInt(ts []genToken) bool {
 	return len(ts) == 1 && isIntText(ts[0].text)
+}
+
+// boundedExpr reports an expression whose distance from a loop variable is a
+// constant, e.g. `i + 5`, `5 + i`, `i - 2`. Such a bound gives a constant trip
+// count per outer step, not a linear one.
+func boundedExpr(ts []genToken) bool {
+	if simpleInt(ts) {
+		return true
+	}
+	if len(ts) == 3 && (ts[1].text == "+" || ts[1].text == "-") {
+		if isIdentText(ts[0].text) && isIntText(ts[2].text) {
+			return true
+		}
+		if isIntText(ts[0].text) && ts[1].text == "+" && isIdentText(ts[2].text) {
+			return true
+		}
+	}
+	return false
 }
 
 // loopHasLog reports whether a loop whose condition identifiers are
@@ -1076,6 +1893,11 @@ func assignedHalvingVars(ts []genToken) map[string]bool {
 			}
 			continue
 		case "=":
+			for k := 0; k < len(rhs); k++ {
+				if (rhs[k].text == "intdiv" || rhs[k].text == "floor") && hasIntLiteral(rhs[k:], 2) {
+					out[name] = true
+				}
+			}
 			for k := 0; k+1 < len(rhs); k++ {
 				switch rhs[k].text {
 				case "/", "//", "*":
@@ -1142,6 +1964,357 @@ func assignsCondFromVars(ts []genToken, cond, vars map[string]bool) bool {
 	return false
 }
 
+// ---------------- local type inference ----------------
+
+// inferVarTypes derives container kinds for local variables from constructor
+// calls, typed declarations and literals. It is deliberately syntactic: only
+// shapes whose kind is unambiguous are recorded, and unknown variables stay
+// unknown so callers keep their conservative cost.
+func inferVarTypes(s *genSource, f *genericFunc) map[string]string {
+	out := make(map[string]string)
+	if f.bodyLo < 0 || f.bodyHi < f.bodyLo {
+		return out
+	}
+	for name, kind := range inferParamKinds(f.fn.Signature, s.lang) {
+		out[name] = kind
+	}
+	lo, hi := f.bodyLo, f.bodyHi
+	if hi >= len(s.toks) {
+		hi = len(s.toks) - 1
+	}
+	for i := lo; i <= hi; i++ {
+		if s.toks[i].text != "=" {
+			continue
+		}
+		name := assignTargetName(s, i, lo)
+		if name == "" {
+			continue
+		}
+		kind := declaredKind(s, i, lo)
+		if kind == "" {
+			kind = rhsKind(s, i, hi)
+		}
+		if kind == "" && assignRHSIsStringLiteral(s, i) {
+			kind = kindString
+		}
+		if kind != "" {
+			out[strings.ToLower(name)] = kind
+		}
+	}
+	// Declarations without an initializer: `std::set<int> seen;`.
+	for i := lo; i <= hi; i++ {
+		if !isIdentText(s.toks[i].text) || i+1 > hi {
+			continue
+		}
+		if s.toks[i+1].text != ";" && s.toks[i+1].text != "," {
+			continue
+		}
+		j := i - 1
+		if j < lo {
+			continue
+		}
+		var typ string
+		if s.toks[j].text == ">" {
+			depth := 0
+			for ; j >= lo && i-j < 24; j-- {
+				switch s.toks[j].text {
+				case ">":
+					depth++
+				case "<":
+					depth--
+					if depth == 0 {
+						if j-1 >= lo && isIdentText(s.toks[j-1].text) {
+							typ = s.toks[j-1].text
+						}
+						j = -1
+					}
+				}
+				if j < 0 {
+					break
+				}
+			}
+		} else if isIdentText(s.toks[j].text) {
+			typ = s.toks[j].text
+		}
+		if k := containerKindFor(s.lang, typ); k != "" {
+			out[strings.ToLower(s.toks[i].text)] = k
+		}
+	}
+	return out
+}
+
+// assignTargetName returns the variable assigned at the "=" token index eq.
+func assignTargetName(s *genSource, eq, lo int) string {
+	if eq-1 >= lo && isIdentText(s.toks[eq-1].text) {
+		return s.toks[eq-1].text
+	}
+	// `name: Type =`: walk back to the top-level colon and take its left side.
+	depth := 0
+	for i := eq - 1; i >= lo && eq-i < 32; i-- {
+		switch s.toks[i].text {
+		case "]", ")", ">", "}":
+			depth++
+		case "[", "(", "<", "{":
+			if depth > 0 {
+				depth--
+			}
+		case ":":
+			if depth == 0 && i-1 >= lo && isIdentText(s.toks[i-1].text) {
+				return s.toks[i-1].text
+			}
+		case ";":
+			return ""
+		}
+	}
+	return ""
+}
+
+// rhsKind classifies the expression starting just after an "=" token.
+func rhsKind(s *genSource, eq, hi int) string {
+	i := eq + 1
+	if i > hi {
+		return ""
+	}
+	switch s.toks[i].text {
+	case "new":
+		if i+1 <= hi && isIdentText(s.toks[i+1].text) {
+			return containerKindFor(s.lang, s.toks[i+1].text)
+		}
+	case "[":
+		if m := s.match[i]; m > i {
+			if topLevelToken(s.toks, i+1, m, ":") >= 0 {
+				return kindMap
+			}
+			return kindList
+		}
+	case "{":
+		if m := s.match[i]; m > i {
+			if topLevelToken(s.toks, i+1, m, ":") >= 0 {
+				return kindMap
+			}
+			if m > i+1 {
+				return kindSet
+			}
+			return ""
+		}
+	}
+	if isIdentText(s.toks[i].text) {
+		name := s.toks[i].text
+		// `Set<Int>(...)`, `HashSet<...>(...)`, `Set(...)`, `set()`.
+		if k := containerKindFor(s.lang, name); k != "" {
+			if i+1 <= hi && (s.toks[i+1].text == "(" || s.toks[i+1].text == "<") {
+				return k
+			}
+		}
+		if k := kindForFactory(name); k != "" {
+			if i+1 <= hi && s.toks[i+1].text == "(" {
+				return k
+			}
+		}
+		// Rust constructors are paths: `HashSet::new()`,
+		// `std::collections::BTreeMap::with_capacity(n)`, `HashMap::<K, V>::new()`.
+		if s.lang == "rust" {
+			for j := i; j+2 <= hi && s.toks[j+1].text == "::"; j += 2 {
+				if k := containerKindFor(s.lang, s.toks[j].text); k != "" {
+					return k
+				}
+			}
+		}
+	}
+	if exprIsStringLiteral(s, i) {
+		return kindString
+	}
+	return ""
+}
+
+// declaredKind classifies the declared type immediately before `=`.
+func declaredKind(s *genSource, eq, lo int) string {
+	// `Type name =`, `Type<T> name =`, `name: Type =`.
+	if eq-2 >= lo && isIdentText(s.toks[eq-2].text) {
+		if k := containerKindFor(s.lang, s.toks[eq-2].text); k != "" {
+			return k
+		}
+		if isStringTypeName(s.toks[eq-2].text) {
+			return kindString
+		}
+	}
+	// Generic type: walk back over `<...>`.
+	j := eq - 1
+	if j >= lo && isIdentText(s.toks[j].text) {
+		j--
+	}
+	if j >= lo && s.toks[j].text == ">" {
+		depth := 0
+		for ; j >= lo && eq-j < 24; j-- {
+			switch s.toks[j].text {
+			case ">":
+				depth++
+			case "<":
+				depth--
+				if depth == 0 && j-1 >= lo && isIdentText(s.toks[j-1].text) {
+					return containerKindFor(s.lang, s.toks[j-1].text)
+				}
+			case ";", "{", "}":
+				return ""
+			}
+		}
+	}
+	// `name: Type =` annotation.
+	for j = eq - 1; j >= lo && eq-j < 16; j-- {
+		if s.toks[j].text == ":" && j+1 <= eq-1 && isIdentText(s.toks[j+1].text) {
+			if k := containerKindFor(s.lang, s.toks[j+1].text); k != "" {
+				return k
+			}
+			if isStringTypeName(s.toks[j+1].text) {
+				return kindString
+			}
+			return ""
+		}
+		if s.toks[j].text == ";" || s.toks[j].text == "{" || s.toks[j].text == "}" {
+			break
+		}
+	}
+	return ""
+}
+
+const (
+	kindSet           = "set"
+	kindSortedSet     = "sortedset"
+	kindMap           = "map"
+	kindSortedMap     = "sortedmap"
+	kindList          = "list"
+	kindLinkedList    = "linkedlist"
+	kindDeque         = "deque"
+	kindStringBuilder = "stringbuilder"
+	kindString        = "string"
+	kindArray         = "array"
+)
+
+// containerKindFor applies language semantics to container type names: C++
+// std::map/set are trees while unordered_* are hashes; Rust BTree* are trees.
+func containerKindFor(lang, name string) string {
+	l := strings.ToLower(name)
+	if i := strings.LastIndex(l, "::"); i >= 0 {
+		l = l[i+2:]
+	}
+	if lang == "cpp" {
+		switch l {
+		case "map", "multimap":
+			return kindSortedMap
+		case "set", "multiset":
+			return kindSortedSet
+		}
+	}
+	if lang == "rust" {
+		switch l {
+		case "btreemap":
+			return kindSortedMap
+		case "btreeset":
+			return kindSortedSet
+		case "hashmap":
+			return kindMap
+		case "hashset":
+			return kindSet
+		}
+	}
+	return kindForContainerName(l)
+}
+
+func kindForContainerName(name string) string {
+	switch strings.ToLower(name) {
+	case "set", "hashset", "linkedhashset", "setof", "mutablesetof", "unordered_set",
+		"hashsetof", "uniqueset", "frozenset":
+		return kindSet
+	case "treeset", "sortedset", "sortedsetof", "btreeset":
+		return kindSortedSet
+	case "map", "hashmap", "dictionary", "unordered_map", "mapof", "mutablemapof",
+		"hashmapof", "sortedmapof", "concurrenthashmap":
+		return kindMap
+	case "sortedmap", "treemap", "sorteddictionary", "btreemap":
+		return kindSortedMap
+	case "list", "arraylist", "mutablelistof", "listof", "arraylistof",
+		"collection", "iterable", "sequenceof":
+		return kindList
+	case "linkedlist":
+		return kindLinkedList
+	case "deque", "arraydeque", "queue", "stack":
+		return kindDeque
+	case "array", "vector", "arrayof", "slice":
+		return kindArray
+	case "stringbuilder", "stringbuffer":
+		return kindStringBuilder
+	}
+	return ""
+}
+
+func kindForFactory(name string) string {
+	switch strings.ToLower(name) {
+	case "set", "frozenset":
+		return kindSet
+	case "dict", "defaultdict", "counter", "ordereddict":
+		return kindMap
+	case "list", "tuple":
+		return kindList
+	case "deque":
+		return kindDeque
+	}
+	return ""
+}
+
+func isStringTypeName(name string) bool {
+	switch strings.ToLower(name) {
+	case "string", "str", "nsstring":
+		return true
+	}
+	return false
+}
+
+// exprIsStringLiteral reports whether the source at token i begins a quoted
+// string. String contents are masked, so the original bytes are inspected.
+func exprIsStringLiteral(s *genSource, i int) bool {
+	if i >= len(s.toks) {
+		return false
+	}
+	pos := s.toks[i].pos
+	for pos < len(s.src) {
+		switch s.src[pos] {
+		case ' ', '\t', '\r', '\n', '(', '[':
+			pos++
+			continue
+		case '"', '\'', '`':
+			return true
+		}
+		if pos >= s.toks[i].pos+8 {
+			return false
+		}
+		break
+	}
+	return false
+}
+
+// assignRHSIsStringLiteral inspects the original bytes after an "=" token.
+// String literals are masked out of the token stream, so `s = ""` has no
+// tokens on its right-hand side.
+func assignRHSIsStringLiteral(s *genSource, eq int) bool {
+	if eq < 0 || eq >= len(s.toks) {
+		return false
+	}
+	pos := s.toks[eq].pos + len(s.toks[eq].text)
+	for pos < len(s.src) {
+		switch s.src[pos] {
+		case ' ', '\t', '\r':
+			pos++
+			continue
+		case '\n', ';':
+			return false
+		case '"', '\'', '`':
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 // ---------------- recursion ----------------
 
 func (e *genericBigO) recursion(f *genericFunc) BigOResult {
@@ -1151,7 +2324,7 @@ func (e *genericBigO) recursion(f *genericFunc) BigOResult {
 	sites := callSitesInRange(e.s, f.bodyLo, f.bodyHi)
 	var rec []genCallSite
 	for _, cs := range sites {
-		if !e.isSelfCall(cs.name, cs.recv, f) {
+		if !e.isSelfCall(cs, f) {
 			continue
 		}
 		if f.python {
@@ -1190,19 +2363,44 @@ func (e *genericBigO) recursion(f *genericFunc) BigOResult {
 		treeTraversal = treeTraversal || inTree
 		maxProduct = maxProduct.Max(prod)
 	}
+	recCount := len(rec)
+	if recCount >= 2 && !f.python && mutuallyExclusiveCalls(e.s, rec, f.bodyLo, f.bodyHi) {
+		// One call per branch executes on a given path, e.g. binary search's
+		// two halving calls. It is not an overlapping/exponential tree.
+		recCount = 1
+	}
+	otherLinear := false
+	for _, cs := range sites {
+		if e.isSelfCall(cs, f) || e.insideNestedBrace(f, cs.tok) {
+			continue
+		}
+		for _, callee := range e.resolve(cs, f) {
+			if callee == f {
+				continue
+			}
+			if r := e.sess.engine(callee.file).analyze(callee); !r.C.Exponential && r.C.NPow > 0 {
+				otherLinear = true
+			}
+		}
+	}
+	memoized := e.hasMemoCache(f)
 	var c Complexity
 	var shape string
 	switch {
-	case len(rec) == 1 && halving:
+	case memoized && recCount >= 2 && !halving && (decrement || linear):
+		c, shape = ON(), "memoized recursive calls → O(n) (one evaluation per distinct input)"
+	case recCount == 1 && halving:
 		c, shape = OLogN(), "single halving recursive call → O(log n)"
-	case len(rec) >= 2 && halving && !decrement:
+	case recCount >= 2 && halving && !decrement:
 		c, shape = ONLogN(), "two divide-and-conquer recursive calls → O(n log n)"
-	case len(rec) >= 2 && decrement:
+	case recCount >= 2 && decrement:
 		c, shape = OExp(), "overlapping recursive calls with decremented input → O(2^n)"
 	case treeTraversal && !halving && !decrement && maxProduct.IsConstant():
 		c, shape = ON(), "recursive call over tree children → O(n) (each node visited once)"
-	case len(rec) == 1:
+	case recCount == 1:
 		c, shape = ON(), "single recursive call → O(n)"
+	case !halving && !decrement && otherLinear:
+		c, shape = ONLogN(), "two recursive branches plus linear work per level → O(n log n)"
 	case !halving && !decrement && linear:
 		c, shape = ON(), "recursive traversal → O(n)"
 	default:
@@ -1219,6 +2417,159 @@ func (e *genericBigO) recursion(f *genericFunc) BigOResult {
 		C:         c,
 		Evidence:  evidence,
 	}
+}
+
+// mutuallyExclusiveCalls reports whether every pair of calls sits in opposite
+// branches of some if/else. Such calls are alternatives, not both executed.
+func mutuallyExclusiveCalls(s *genSource, calls []genCallSite, lo, hi int) bool {
+	branches := ifBranchRanges(s, lo, hi)
+	if len(branches) == 0 {
+		return false
+	}
+	for i := 0; i < len(calls); i++ {
+		for j := i + 1; j < len(calls); j++ {
+			if !callsExclusive(branches, calls[i].tok, calls[j].tok) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func callsExclusive(branches []ifBranchRange, a, b int) bool {
+	for _, br := range branches {
+		aThen := br.thenLo <= a && a <= br.thenHi
+		bThen := br.thenLo <= b && b <= br.thenHi
+		aElse := br.elseLo <= a && a <= br.elseHi
+		bElse := br.elseLo <= b && b <= br.elseHi
+		if (aThen && bElse) || (aElse && bThen) {
+			return true
+		}
+		// A branch that returns makes everything after it unreachable on that
+		// path: `if (...) { return f(...); } ... return f(...);`.
+		if br.hasReturn {
+			if (aThen && !bThen) || (bThen && !aThen) {
+				return true
+			}
+			if (aElse && !bElse) || (bElse && !aElse) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type ifBranchRange struct {
+	thenLo, thenHi int
+	elseLo, elseHi int
+	hasReturn      bool
+}
+
+func ifBranchRanges(s *genSource, lo, hi int) []ifBranchRange {
+	if hi >= len(s.toks) {
+		hi = len(s.toks) - 1
+	}
+	var out []ifBranchRange
+	for i := lo; i <= hi; i++ {
+		if s.toks[i].text != "if" {
+			continue
+		}
+		open := i + 1
+		for open <= hi && s.toks[open].text != "(" {
+			if s.toks[open].text == "{" || s.toks[open].text == ";" {
+				open = -1
+				break
+			}
+			open++
+		}
+		if open < 0 || open > hi || s.toks[open].text != "(" {
+			continue
+		}
+		condClose := s.match[open]
+		if condClose < 0 || condClose+1 > hi {
+			continue
+		}
+		thenLo, thenHi := s.blockBody(condClose+1, hi)
+		if thenHi < thenLo {
+			continue
+		}
+		br := ifBranchRange{thenLo: thenLo, thenHi: thenHi, elseLo: 0, elseHi: -1}
+		for k := thenLo; k <= thenHi; k++ {
+			if s.toks[k].text == "return" || s.toks[k].text == "throw" {
+				br.hasReturn = true
+				break
+			}
+		}
+		next := thenHi + 1
+		if next <= hi && s.toks[next].text == "}" {
+			next++
+		}
+		if next <= hi && s.toks[next].text == "else" {
+			elseLo, elseHi := s.blockBody(next+1, hi)
+			if elseHi >= elseLo {
+				br.elseLo, br.elseHi = elseLo, elseHi
+			}
+		}
+		out = append(out, br)
+	}
+	return out
+}
+
+// hasMemoCache reports whether the function reads and writes the same map or
+// slice-like cache. It is the syntactic signature of memoized recursion:
+// `memo.get(n)` / `memo.set(n, v)`, `memo[n]` / `memo[n] = v`, or a Python
+// @lru_cache decorator.
+func (e *genericBigO) hasMemoCache(f *genericFunc) bool {
+	if f.bodyLo < 0 || f.bodyHi < f.bodyLo {
+		return false
+	}
+	reads := make(map[string]bool)
+	writes := make(map[string]bool)
+	for i := f.bodyLo; i <= f.bodyHi && i < len(e.s.toks); i++ {
+		t := e.s.toks[i]
+		if !isIdentText(t.text) {
+			continue
+		}
+		name := strings.ToLower(t.text)
+		if i+2 <= f.bodyHi && e.s.toks[i+1].text == "." {
+			switch strings.ToLower(e.s.toks[i+2].text) {
+			case "get", "getordefault", "trygetvalue", "containskey", "contains",
+				"getorput", "getorelse":
+				reads[name] = true
+				if strings.ToLower(e.s.toks[i+2].text) == "getorput" {
+					writes[name] = true
+				}
+			case "set", "put", "insert", "add", "addorupdate", "store":
+				writes[name] = true
+			}
+		}
+		if i+1 <= f.bodyHi && e.s.toks[i+1].text == "[" {
+			if close := e.s.match[i+1]; close > i {
+				reads[name] = true
+				if close+1 <= f.bodyHi && (e.s.toks[close+1].text == "=" || e.s.toks[close+1].text == "+=") {
+					writes[name] = true
+				}
+			}
+		}
+	}
+	for name := range reads {
+		if writes[name] {
+			return true
+		}
+	}
+	// Python decorators sit before the function signature line.
+	if f.python {
+		for i := 0; i < len(e.s.toks) && e.s.toks[i].line < f.fn.StartLine; i++ {
+			if e.s.toks[i].line < f.fn.StartLine-4 {
+				continue
+			}
+			switch strings.ToLower(e.s.toks[i].text) {
+			case "lru_cache", "cache", "functools":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func callArgs(s *genSource, tok int) [][]genToken {

@@ -14,6 +14,7 @@ import (
 
 type cacheEntry struct {
 	hash [sha256.Size]byte
+	gen  uint64
 	a    Analysis
 }
 
@@ -23,21 +24,61 @@ type Engine struct {
 	limits config.Limits
 	mu     sync.Mutex
 	cache  map[string]cacheEntry
+	// gen counts workspace changes. A file's Big-O includes the costs of
+	// functions it calls in other files, so an analysis or project index
+	// from an older generation is recomputed.
+	gen uint64
+
+	projMu    sync.Mutex
+	projects  map[string]*projectEntry // by language family
+	goLoaders map[string]*goLoaderEntry
 }
+
+// goLoaderEntry caches one Go module's type-checked packages for a
+// generation; packages load lazily as files of the module are analyzed.
+type goLoaderEntry struct {
+	gen    uint64
+	loader *goLoader
+}
+
+// projectEntry is the cross-file index of one language family. parsed keeps
+// each file's parse so a rebuild re-parses only files whose bytes changed.
+type projectEntry struct {
+	gen    uint64
+	proj   *genProject
+	parsed map[string]parsedFile
+}
+
+type parsedFile struct {
+	hash [sha256.Size]byte
+	lang string
+	file *genFile
+}
+
+// Bounds on the files indexed for cross-file call resolution per language
+// family. Calls into files beyond them count as O(1) and the analysis says so.
+const (
+	maxProjectFiles = 4000
+	maxProjectBytes = 64 << 20
+)
 
 // NewEngine creates an analysis engine.
 func NewEngine(ws *workspace.Workspace, cfg config.Config) *Engine {
 	return &Engine{
-		ws:     ws,
-		limits: cfg.Limits,
-		cache:  make(map[string]cacheEntry),
+		ws:        ws,
+		limits:    cfg.Limits,
+		cache:     make(map[string]cacheEntry),
+		projects:  make(map[string]*projectEntry),
+		goLoaders: make(map[string]*goLoaderEntry),
 	}
 }
 
-// Invalidate forgets a file's cached analysis.
+// Invalidate forgets a file's cached analysis and marks every other analysis
+// stale, since any of them may call into the changed file.
 func (e *Engine) Invalidate(rel string) {
 	e.mu.Lock()
 	delete(e.cache, rel)
+	e.gen++
 	e.mu.Unlock()
 }
 
@@ -52,29 +93,41 @@ func (e *Engine) Analyze(rel string) (Analysis, error) {
 	}
 	sum := sha256.Sum256(src)
 	e.mu.Lock()
-	if c, ok := e.cache[rel]; ok && c.hash == sum {
+	gen := e.gen
+	if c, ok := e.cache[rel]; ok && c.hash == sum && c.gen == gen {
 		e.mu.Unlock()
 		return c.a, nil
 	}
 	e.mu.Unlock()
 	lang := workspace.Language(rel)
-	a, err := e.analyzeSource(rel, lang, src)
+	a, err := e.analyzeSource(rel, lang, src, gen)
 	if err != nil {
 		return a, err
 	}
 	e.mu.Lock()
-	e.cache[rel] = cacheEntry{hash: sum, a: a}
+	e.cache[rel] = cacheEntry{hash: sum, gen: gen, a: a}
 	e.mu.Unlock()
 	return a, nil
 }
 
-func (e *Engine) analyzeSource(rel, lang string, src []byte) (Analysis, error) {
+// genericLanguage reports the languages of the token/indentation analyzer.
+func genericLanguage(lang string) bool {
 	switch lang {
-	case "go":
-		return analyzeGo(rel, src)
 	case "python", "javascript", "javascriptreact", "typescript", "typescriptreact",
-		"rust", "c", "cpp", "java":
-		return analyzeGeneric(rel, lang, src)
+		"rust", "c", "cpp", "java", "kotlin", "csharp", "swift", "php":
+		return true
+	}
+	return false
+}
+
+func (e *Engine) analyzeSource(rel, lang string, src []byte, gen uint64) (Analysis, error) {
+	switch {
+	case lang == "go":
+		return analyzeGoIn(e.goView(rel, gen), rel, src)
+	case genericLanguage(lang):
+		return analyzeGenericIn(e.project(lang, gen), rel, lang, src)
+	}
+	switch lang {
 	case "html":
 		return analyzeHTML(rel, src)
 	case "css", "scss", "less":
@@ -316,4 +369,78 @@ func buildFocusCallGraph(a Analysis, focus string, maxNodes int) diagram.Graph {
 		g.Add(diagram.Node{ID: "note", Label: "Control-flow extraction is available for Go; showing the call map", Kind: diagram.Note})
 	}
 	return g
+}
+
+// project returns the cross-file index of lang's family as of generation gen,
+// rebuilding it when the workspace changed since it was built.
+func (e *Engine) project(lang string, gen uint64) *genProject {
+	fam := classFamily(lang)
+	e.projMu.Lock()
+	defer e.projMu.Unlock()
+	prev := e.projects[fam]
+	if prev != nil && prev.gen == gen {
+		return prev.proj
+	}
+	var paths []string
+	var total int64
+	truncated := false
+	_ = e.ws.WalkFiles(func(rel string, size int64) bool {
+		l := workspace.Language(rel)
+		if !genericLanguage(l) || classFamily(l) != fam {
+			return true
+		}
+		if len(paths) >= maxProjectFiles || total+size > maxProjectBytes {
+			truncated = true
+			return false
+		}
+		total += size
+		paths = append(paths, rel)
+		return true
+	})
+	parsed := make(map[string]parsedFile, len(paths))
+	files := make([]*genFile, 0, len(paths))
+	for _, rel := range paths {
+		src, err := e.ws.Read(rel)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(src)
+		l := workspace.Language(rel)
+		pf, ok := parsedFile{}, false
+		if prev != nil {
+			pf, ok = prev.parsed[rel]
+			ok = ok && pf.hash == sum && pf.lang == l
+		}
+		if !ok {
+			f, supported := parseGenericFile(rel, l, src)
+			if !supported {
+				continue
+			}
+			pf = parsedFile{hash: sum, lang: l, file: f}
+		}
+		parsed[rel] = pf
+		files = append(files, pf.file)
+	}
+	proj := newGenProject(files, truncated)
+	e.projects[fam] = &projectEntry{gen: gen, proj: proj, parsed: parsed}
+	return proj
+}
+
+// goView type-checks rel's package (with the module packages it imports) as
+// of generation gen and snapshots what an analysis of rel may call into.
+func (e *Engine) goView(rel string, gen uint64) *goView {
+	e.projMu.Lock()
+	defer e.projMu.Unlock()
+	probe := newGoLoader(e.ws, rel)
+	key := probe.modDir + "\x00" + probe.modPath
+	ent := e.goLoaders[key]
+	if ent == nil || ent.gen != gen {
+		ent = &goLoaderEntry{gen: gen, loader: probe}
+		e.goLoaders[key] = ent
+	}
+	p := ent.loader.entry(rel)
+	if p == nil {
+		return nil
+	}
+	return ent.loader.view(p)
 }

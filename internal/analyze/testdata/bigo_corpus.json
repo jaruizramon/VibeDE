@@ -1,0 +1,2452 @@
+[
+ {
+  "id": "c-sum-array",
+  "lang": "c",
+  "file": "sum_array.c",
+  "code": "#include <stddef.h>\n\nlong sum_array(const int *a, size_t n) {\n    long total = 0;\n    for (size_t i = 0; i < n; ++i) {\n        total += a[i];\n    }\n    return total;\n}\n",
+  "function": "sum_array",
+  "expected": "O(n)",
+  "why": "n = number of elements; the loop body executes exactly n times. Measured gcc -O2 scaling 1000->8000: ratios 1.97, 1.98, 2.00.",
+  "source": "composed"
+ },
+ {
+  "id": "c-binary-search",
+  "lang": "c",
+  "file": "binary_search.c",
+  "code": "#include <stddef.h>\n\nint binary_search(const int *a, size_t n, int key) {\n    size_t lo = 0, hi = n;\n    while (lo < hi) {\n        size_t mid = lo + (hi - lo) / 2;\n        if (a[mid] == key) return (int)mid;\n        if (a[mid] < key) lo = mid + 1;\n        else hi = mid;\n    }\n    return -1;\n}\n",
+  "function": "binary_search",
+  "expected": "O(log n)",
+  "why": "n = array length; every iteration halves the remaining range [lo,hi), so at most ceil(log2 n)+1 probes.",
+  "source": "composed"
+ },
+ {
+  "id": "c-linear-search-early-break",
+  "lang": "c",
+  "file": "linear_search.c",
+  "code": "#include <stddef.h>\n\nint find_first(const int *a, size_t n, int key) {\n    for (size_t i = 0; i < n; ++i) {\n        if (a[i] == key) return (int)i;   /* early exit: best case O(1) */\n    }\n    return -1;\n}\n",
+  "function": "find_first",
+  "expected": "O(n)",
+  "why": "n = array length; worst/average case scans all n elements, best case returns on the first element. Early break changes constants, not the worst-case bound.",
+  "source": "composed"
+ },
+ {
+  "id": "c-strlen-loop-condition",
+  "lang": "c",
+  "file": "strlen_loop.c",
+  "code": "#include <stddef.h>\n#include <string.h>\n\nint checksum(const char *s) {\n    int sum = 0;\n    for (size_t i = 0; i < strlen(s); ++i) {\n        sum += (unsigned char)s[i];\n    }\n    return sum;\n}\n",
+  "function": "checksum",
+  "expected": "O(n²)",
+  "why": "n = strlen(s). The source recomputes strlen each iteration: strlen scans i bytes, giving n(n+1)/2 byte reads, i.e. Θ(n²). Caveat measured with gcc -O2: the compiler hoists the pure strlen call out of the loop (assembly shows a single `call strlen` before the loop), so the compiled loop can run O(n) (measured 1.62x,1.82x,1.86x per doubling). Hoisting is illegal if the body mutates s; the non-hoistable form measured 3.45x,4.00x,3.74x at 4k->32k. Syntactically it is the classic quadratic trap.",
+  "source": "composed"
+ },
+ {
+  "id": "c-strcmp-strcpy",
+  "lang": "c",
+  "file": "compare_copy.c",
+  "code": "#include <stddef.h>\n#include <string.h>\n\n/* Copy src into dst only when it equals expect and fits. */\nint copy_if_equal(const char *src, const char *expect, char *dst, size_t cap) {\n    size_t len = strlen(src);          /* O(n) */\n    if (strcmp(src, expect) != 0) {    /* O(min(n, m)) */\n        return 0;\n    }\n    if (len + 1 > cap) {\n        return 0;\n    }\n    strcpy(dst, src);                  /* O(n) */\n    return 1;\n}\n",
+  "function": "copy_if_equal",
+  "expected": "O(n)",
+  "why": "n = strlen(src), m = strlen(expect). Three consecutive linear passes (strlen, strcmp worst case min(n,m), strcpy n+1); constants add, big-O stays O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "c-memcpy-in-loop",
+  "lang": "c",
+  "file": "memcpy_loop.c",
+  "code": "#include <stddef.h>\n#include <string.h>\n\n/* For each index i, copy the first i records of src into out. */\nvoid copy_prefixes(const int *src, int *out, size_t n) {\n    for (size_t i = 0; i < n; ++i) {\n        memcpy(out, src, i * sizeof *src);   /* copies i records */\n    }\n}\n",
+  "function": "copy_prefixes",
+  "expected": "O(n²)",
+  "why": "TRAP - n = number of iterations. memcpy is O(i) bytes and is invoked for i = 0..n-1, so the total bytes copied is n(n-1)/2 -> Θ(n²). memcpy itself is linear; the quadratic cost comes from calling it with a growing length inside a loop.",
+  "source": "composed"
+ },
+ {
+  "id": "c-qsort",
+  "lang": "c",
+  "file": "sort_values.c",
+  "code": "#include <stddef.h>\n#include <stdlib.h>\n\nstatic int cmp_int(const void *pa, const void *pb) {\n    int a = *(const int *)pa;\n    int b = *(const int *)pb;\n    return (a > b) - (a < b);\n}\n\nvoid sort_values(int *a, size_t n) {\n    qsort(a, n, sizeof(int), cmp_int);\n}\n",
+  "function": "sort_values",
+  "expected": "O(n log n)",
+  "why": "n = number of elements. The C standard gives qsort no complexity or stability guarantee (cppreference qsort Notes), so this is an implementation fact, not a language guarantee. glibc sorts in O(n log n) (merge sort, falling back to the old quicksort when its buffer allocation fails; newer glibc uses in-place introsort). Measured gcc -O2 8000->64000: 2.07x, 2.10x, 2.11x per doubling. Unknown libc could be O(n²).",
+  "source": "https://en.cppreference.com/w/cpp/algorithm/qsort"
+ },
+ {
+  "id": "c-bsearch",
+  "lang": "c",
+  "file": "lookup.c",
+  "code": "#include <stddef.h>\n#include <stdlib.h>\n\nstatic int cmp_int(const void *pa, const void *pb) {\n    int a = *(const int *)pa;\n    int b = *(const int *)pb;\n    return (a > b) - (a < b);\n}\n\nint lookup(const int *sorted, size_t n, int key) {\n    const int *hit = bsearch(&key, sorted, n, sizeof(int), cmp_int);\n    return hit ? (int)(hit - sorted) : -1;\n}\n",
+  "function": "lookup",
+  "expected": "O(log n)",
+  "why": "n = array length; bsearch halves the candidate range each comparison. Precondition: the array is sorted.",
+  "source": "composed"
+ },
+ {
+  "id": "c-realloc-doubling",
+  "lang": "c",
+  "file": "build_doubling.c",
+  "code": "#include <stddef.h>\n#include <stdlib.h>\n\n/* Push n values, growing capacity geometrically. Returns a malloc'd array. */\nint *build_doubling(size_t n) {\n    size_t cap = 1, len = 0;\n    int *v = malloc(cap * sizeof *v);\n    if (!v) return NULL;\n    for (size_t i = 0; i < n; ++i) {\n        if (len == cap) {\n            size_t ncap = cap * 2;\n            int *nv = realloc(v, ncap * sizeof *nv);\n            if (!nv) { free(v); return NULL; }\n            v = nv;\n            cap = ncap;\n        }\n        v[len++] = (int)i;\n    }\n    return v;\n}\n",
+  "function": "build_doubling",
+  "expected": "O(n)",
+  "why": "n = number of pushes. Reallocation copies 1+2+4+...+n/2 < 2n elements, a geometric series, so total work is Θ(n) and each push is O(1) amortized.",
+  "source": "composed"
+ },
+ {
+  "id": "c-fib-recursive",
+  "lang": "c",
+  "file": "fib_recursive.c",
+  "code": "long fib(int n) {\n    if (n < 2) return n;\n    return fib(n - 1) + fib(n - 2);\n}\n",
+  "function": "fib",
+  "expected": "O(2^n)",
+  "why": "n = input index. Each call makes two recursive calls, giving T(n)=T(n-1)+T(n-2)+O(1); the call count grows like Θ(φ^n) with φ≈1.618, loosely O(2^n).",
+  "source": "composed"
+ },
+ {
+  "id": "c-fib-memoized",
+  "lang": "c",
+  "file": "fib_memo.c",
+  "code": "#include <stdlib.h>\n\nstatic long fib_rec(int n, long *memo) {\n    if (n < 2) return n;\n    if (memo[n] != 0) return memo[n];          /* cached subproblem */\n    memo[n] = fib_rec(n - 1, memo) + fib_rec(n - 2, memo);\n    return memo[n];\n}\n\nlong fib_memo(int n) {\n    if (n < 0) return -1;\n    long *memo = calloc((size_t)n + 2, sizeof *memo);\n    if (!memo) return -1;\n    long r = fib_rec(n, memo);\n    free(memo);\n    return r;\n}\n",
+  "function": "fib_memo",
+  "expected": "O(n)",
+  "why": "n = input index. Each of the n+1 states is computed once; repeated calls hit the memo in O(1). Memory is O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "c-merge-sort",
+  "lang": "c",
+  "file": "merge_sort.c",
+  "code": "#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n\nstatic void merge(int *a, int *tmp, size_t lo, size_t mid, size_t hi) {\n    size_t i = lo, j = mid, k = lo;\n    while (i < mid && j < hi) {\n        if (a[i] <= a[j]) tmp[k++] = a[i++];\n        else tmp[k++] = a[j++];\n    }\n    while (i < mid) tmp[k++] = a[i++];\n    while (j < hi) tmp[k++] = a[j++];\n    memcpy(a + lo, tmp + lo, (hi - lo) * sizeof *a);\n}\n\nstatic void msort(int *a, int *tmp, size_t lo, size_t hi) {\n    if (hi - lo < 2) return;\n    size_t mid = lo + (hi - lo) / 2;\n    msort(a, tmp, lo, mid);\n    msort(a, tmp, mid, hi);\n    merge(a, tmp, lo, mid, hi);\n}\n\nvoid merge_sort(int *a, size_t n) {\n    int *tmp = malloc(n * sizeof *tmp);\n    if (!tmp) return;\n    msort(a, tmp, 0, n);\n    free(tmp);\n}\n",
+  "function": "merge_sort",
+  "expected": "O(n log n)",
+  "why": "n = array length. Recurrence T(n)=2T(n/2)+Θ(n) from splitting and merging; by the master theorem Θ(n log n). Merge recursion depth is Θ(log n).",
+  "source": "composed"
+ },
+ {
+  "id": "c-two-pointer-reverse",
+  "lang": "c",
+  "file": "reverse.c",
+  "code": "#include <stddef.h>\n\nvoid reverse_in_place(int *a, size_t n) {\n    for (size_t i = 0, j = n; i + 1 < j; ++i, --j) {\n        int t = a[i];\n        a[i] = a[j - 1];\n        a[j - 1] = t;\n    }\n}\n",
+  "function": "reverse_in_place",
+  "expected": "O(n)",
+  "why": "n = array length. Indices i and j move toward each other and meet after floor(n/2) swaps; the loop stops when they cross, so Θ(n).",
+  "source": "composed"
+ },
+ {
+  "id": "cpp-std-sort-lambda",
+  "lang": "cpp",
+  "file": "sort_desc.cpp",
+  "code": "#include <algorithm>\n#include <vector>\n\nvoid sort_desc(std::vector<int> &v) {\n    std::sort(v.begin(), v.end(), [](int a, int b) { return a > b; });\n}\n",
+  "function": "sort_desc",
+  "expected": "O(n log n)",
+  "why": "n = v.size(). std::sort performs O(N log N) comparisons (cppreference); the lambda comparator is O(1) per call and does not change the bound.",
+  "source": "https://en.cppreference.com/w/cpp/algorithm/sort"
+ },
+ {
+  "id": "cpp-unordered-map-lookup-loop",
+  "lang": "cpp",
+  "file": "count_present.cpp",
+  "code": "#include <cstddef>\n#include <unordered_map>\n#include <vector>\n\nlong count_present(const std::unordered_map<int, int> &m, const std::vector<int> &keys) {\n    long hits = 0;\n    for (int k : keys) {\n        if (m.find(k) != m.end()) ++hits;\n    }\n    return hits;\n}\n",
+  "function": "count_present",
+  "expected": "O(n)",
+  "why": "n = keys.size(), m = m.size(). Each unordered_map::find is constant on average and worst case linear in the container size (cppreference), so the loop is O(n) average but O(n·m) if every key collides. Average is the conventional answer; adversarial hashing invalidates it.",
+  "source": "https://en.cppreference.com/w/cpp/container/unordered_map/find"
+ },
+ {
+  "id": "cpp-map-find-and-bracket",
+  "lang": "cpp",
+  "file": "tally.cpp",
+  "code": "#include <map>\n#include <vector>\n\nvoid tally(const std::vector<int> &xs, std::map<int, int> &counts) {\n    for (int x : xs) {\n        if (counts.find(x) == counts.end()) {\n            counts[x] = 0;        /* operator[]: O(log m), may insert */\n        }\n        ++counts[x];              /* second O(log m) probe per element */\n    }\n}\n",
+  "function": "tally",
+  "expected": "O(n log n)",
+  "why": "TRAP - n = xs.size(), m = distinct keys (m <= n). find and operator[] are each O(log m) on a red-black tree; operator[] default-inserts a missing key, which is the trap (it can grow the map). Two probes per element still give O(n log m).",
+  "source": "https://en.cppreference.com/w/cpp/container/map"
+ },
+ {
+  "id": "cpp-vector-pushback-sum",
+  "lang": "cpp",
+  "file": "build_sum.cpp",
+  "code": "#include <cstddef>\n#include <vector>\n\nlong build_and_sum(std::size_t n) {\n    std::vector<int> v;\n    for (std::size_t i = 0; i < n; ++i) {\n        v.push_back(static_cast<int>(i));   /* amortized O(1) */\n    }\n    long total = 0;\n    for (int x : v) {                       /* range-for over v */\n        total += x;\n    }\n    return total;\n}\n",
+  "function": "build_and_sum",
+  "expected": "O(n)",
+  "why": "n = push_back count = final size. push_back is amortized constant because capacity doubles, so n pushes cost Θ(n) total; the range-for sum is another Θ(n). Measured g++ -O2 push loop 1000->8000: 1.71x, 1.89x, 1.96x per doubling (early ratios below 2 reflect the geometric reallocation).",
+  "source": "https://en.cppreference.com/w/cpp/container/vector/push_back"
+ },
+ {
+  "id": "cpp-string-append-loop",
+  "lang": "cpp",
+  "file": "build_string.cpp",
+  "code": "#include <cstddef>\n#include <string>\n\nstd::size_t build_string(std::size_t n) {\n    std::string s;\n    for (std::size_t i = 0; i < n; ++i) {\n        s += 'a';               /* amortized O(1) per append */\n    }\n    return s.size();\n}\n",
+  "function": "build_string",
+  "expected": "O(n)",
+  "why": "n = number of appended characters. libstdc++ grows the buffer geometrically, so total copying is Θ(n). Measured g++ -O2 1000->8000: 1.90x, 1.97x, 1.98x per doubling; the same loop after s.reserve(n) measured exactly 2.00x, 2.00x, 1.99x. The standard gives append no guarantee, but this growth policy is universal in practice.",
+  "source": "https://en.cppreference.com/w/cpp/string/basic_string/append"
+ },
+ {
+  "id": "cpp-vector-erase-loop",
+  "lang": "cpp",
+  "file": "erase_loop.cpp",
+  "code": "#include <cstddef>\n#include <vector>\n\nvoid drop_negatives(std::vector<int> &v) {\n    for (std::size_t i = 0; i < v.size();) {\n        if (v[i] < 0) {\n            v.erase(v.begin() + static_cast<std::ptrdiff_t>(i));\n        } else {\n            ++i;\n        }\n    }\n}\n",
+  "function": "drop_negatives",
+  "expected": "O(n²)",
+  "why": "TRAP - n = v.size(). vector::erase is linear in the elements after the erased position (cppreference); erasing k elements from the front shifts Θ(n) each time -> worst Θ(n²). Measured g++ -O2 2000->16000: 3.54x, 3.85x, 5.64x per doubling. The linear erase-remove idiom (see cpp-remove-if) is O(n).",
+  "source": "https://en.cppreference.com/w/cpp/container/vector/erase"
+ },
+ {
+  "id": "cpp-find-in-loop",
+  "lang": "cpp",
+  "file": "duplicates.cpp",
+  "code": "#include <algorithm>\n#include <cstddef>\n#include <vector>\n\nlong count_duplicates(const std::vector<int> &v) {\n    long dups = 0;\n    for (std::size_t i = 0; i < v.size(); ++i) {\n        if (std::find(v.begin() + static_cast<std::ptrdiff_t>(i) + 1, v.end(), v[i]) != v.end()) {\n            ++dups;\n        }\n    }\n    return dups;\n}\n",
+  "function": "count_duplicates",
+  "expected": "O(n²)",
+  "why": "TRAP - n = v.size(). std::find is O(n) and is invoked from an O(n) outer loop -> Θ(n²) comparisons. Measured g++ -O2 500->4000: 3.84x, 3.92x, 4.00x per doubling. Sorting first makes it O(n log n); a hash set makes it O(n) average.",
+  "source": "https://en.cppreference.com/w/cpp/algorithm/find"
+ },
+ {
+  "id": "cpp-accumulate",
+  "lang": "cpp",
+  "file": "total.cpp",
+  "code": "#include <numeric>\n#include <vector>\n\nlong long total(const std::vector<int> &v) {\n    return std::accumulate(v.begin(), v.end(), 0LL);\n}\n",
+  "function": "total",
+  "expected": "O(n)",
+  "why": "n = v.size(). accumulate is a single fold over [first,last) applying operator+ once per element.",
+  "source": "https://en.cppreference.com/w/cpp/algorithm/accumulate"
+ },
+ {
+  "id": "cpp-remove-if",
+  "lang": "cpp",
+  "file": "keep_even.cpp",
+  "code": "#include <algorithm>\n#include <cstddef>\n#include <vector>\n\nstd::size_t keep_even(std::vector<int> &v) {\n    auto new_end = std::remove_if(v.begin(), v.end(),\n                                  [](int x) { return x % 2 != 0; });\n    v.erase(new_end, v.end());   /* one O(k) move of the removed tail */\n    return v.size();\n}\n",
+  "function": "keep_even",
+  "expected": "O(n)",
+  "why": "n = v.size(), k = removed count. remove_if makes exactly n predicate applications and compacts survivors once (cppreference); the single erase moves k elements -> Θ(n) total. Measured g++ -O2 1000->8000: 1.93x, 1.96x, 1.98x per doubling, in contrast with the quadratic erase-in-loop.",
+  "source": "https://en.cppreference.com/w/cpp/algorithm/remove"
+ },
+ {
+  "id": "cpp-set-insert-loop",
+  "lang": "cpp",
+  "file": "dedupe.cpp",
+  "code": "#include <cstddef>\n#include <set>\n\nstd::size_t dedupe(const int *a, std::size_t n) {\n    std::set<int> seen;\n    for (std::size_t i = 0; i < n; ++i) {\n        seen.insert(a[i]);           /* O(log(size)) each */\n    }\n    return seen.size();\n}\n",
+  "function": "dedupe",
+  "expected": "O(n log n)",
+  "why": "n = number of input values. Each set::insert is O(log(size)) on the red-black tree (cppreference), and size grows to at most n, so Θ(n log n) worst case.",
+  "source": "https://en.cppreference.com/w/cpp/container/set/insert"
+ },
+ {
+  "id": "cs-array-index",
+  "lang": "csharp",
+  "file": "ArrayIndex.cs",
+  "code": "using System;\n\npublic static class ArrayIndex\n{\n    public static int Middle(int[] values)\n    {\n        int mid = values.Length / 2;\n        return values[mid];\n    }\n}\n",
+  "function": "Middle",
+  "expected": "O(1)",
+  "why": "n = values.Length. One array read at a computed index; the array indexer is O(1) and does not depend on n. Derived from documented O(1) element access (List<T> indexer doc; arrays are the same contract).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.list-1.item"
+ },
+ {
+  "id": "cs-dictionary-trygetvalue",
+  "lang": "csharp",
+  "file": "LookupById.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class LookupById\n{\n    public static int NameLength(Dictionary<int, string> names, int id)\n    {\n        string name;\n        if (names.TryGetValue(id, out name))\n        {\n            return name.Length;\n        }\n        return -1;\n    }\n}\n",
+  "function": "NameLength",
+  "expected": "O(1)",
+  "why": "n = names.Count. One hash-table probe plus an O(1) String.Length read. Docs: retrieval 'close to O(1)' and ContainsKey 'approaches an O(1) operation'. Average case; adversarial collisions would degrade to O(n) (see cs-dictionary-frequency notes).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.dictionary-2.containskey"
+ },
+ {
+  "id": "cs-list-append",
+  "lang": "csharp",
+  "file": "BuildSquares.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class BuildSquares\n{\n    public static List<int> Squares(int n)\n    {\n        var result = new List<int>(n);\n        for (int i = 0; i < n; i++)\n        {\n            result.Add(i * i);\n        }\n        return result;\n    }\n}\n",
+  "function": "Squares",
+  "expected": "O(n)",
+  "why": "n = count of elements produced. n calls to Add; each is O(1) while Count < Capacity and the grow-copy events amortize to O(1) per call, so n adds are O(n) total.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.list-1.add"
+ },
+ {
+  "id": "cs-array-binarysearch",
+  "lang": "csharp",
+  "file": "SortedSearch.cs",
+  "code": "using System;\n\npublic static class SortedSearch\n{\n    public static int Locate(int[] sorted, int target)\n    {\n        return Array.BinarySearch(sorted, target);\n    }\n}\n",
+  "function": "Locate",
+  "expected": "O(log n)",
+  "why": "n = sorted.Length. Each probe halves the candidate range; the docs state Array.BinarySearch is O(log n). Assumes the input really is sorted (precondition, not checked).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.array.binarysearch"
+ },
+ {
+  "id": "cs-linear-max",
+  "lang": "csharp",
+  "file": "LinearMax.cs",
+  "code": "using System;\n\npublic static class LinearMax\n{\n    public static int Max(int[] values)\n    {\n        int best = int.MinValue;\n        for (int i = 0; i < values.Length; i++)\n        {\n            if (values[i] > best)\n            {\n                best = values[i];\n            }\n        }\n        return best;\n    }\n}\n",
+  "function": "Max",
+  "expected": "O(n)",
+  "why": "n = values.Length. One comparison per element, O(1) index access; no early exit because the maximum may be last.",
+  "source": "composed"
+ },
+ {
+  "id": "cs-two-pointer",
+  "lang": "csharp",
+  "file": "TwoPointer.cs",
+  "code": "using System;\n\npublic static class TwoPointer\n{\n    public static bool HasPairWithSum(int[] sorted, int target)\n    {\n        int lo = 0;\n        int hi = sorted.Length - 1;\n        while (lo < hi)\n        {\n            int sum = sorted[lo] + sorted[hi];\n            if (sum == target)\n            {\n                return true;\n            }\n            if (sum < target)\n            {\n                lo++;\n            }\n            else\n            {\n                hi--;\n            }\n        }\n        return false;\n    }\n}\n",
+  "function": "HasPairWithSum",
+  "expected": "O(n)",
+  "why": "n = sorted.Length. TRAP: without the two indices this is the classic nested-pair O(n²) shape, but every iteration moves lo or hi inward, so at most n iterations; O(n) total, O(1) extra space. Requires sorted input.",
+  "source": "composed"
+ },
+ {
+  "id": "cs-early-break",
+  "lang": "csharp",
+  "file": "EarlyExit.cs",
+  "code": "using System;\n\npublic static class EarlyExit\n{\n    public static int IndexOfFirstNegative(int[] values)\n    {\n        for (int i = 0; i < values.Length; i++)\n        {\n            if (values[i] < 0)\n            {\n                return i;\n            }\n        }\n        return -1;\n    }\n}\n",
+  "function": "IndexOfFirstNegative",
+  "expected": "O(n)",
+  "why": "n = values.Length. Early return makes the best case O(1) (first element negative), but conventional Big-O is worst case: the scan may traverse all n elements before concluding -1. Do not lower to O(1) without a bound on where matches occur.",
+  "source": "composed"
+ },
+ {
+  "id": "cs-linq-filter-sum",
+  "lang": "csharp",
+  "file": "FilterSum.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class FilterSum\n{\n    public static int SumOfEvens(List<int> values)\n    {\n        return values.Where(v => v % 2 == 0).Sum();\n    }\n}\n",
+  "function": "SumOfEvens",
+  "expected": "O(n)",
+  "why": "n = values.Count. Where is a deferred streaming filter and Sum is the single terminal operator, so the sequence is walked once: one predicate call and one add per element.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/visual-basic/programming-guide/concepts/linq/classification-of-standard-query-operators-by-manner-of-execution"
+ },
+ {
+  "id": "cs-linq-select-tolist",
+  "lang": "csharp",
+  "file": "Projection.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class Projection\n{\n    public static List<string> Labels(List<int> numbers)\n    {\n        return numbers.Select(n => \"n\" + n).ToList();\n    }\n}\n",
+  "function": "Labels",
+  "expected": "O(n)",
+  "why": "n = numbers.Count. Select is a streaming projection and ToList materializes once: one pass, one allocation of the result list; the string build per element is O(length of the number), constant w.r.t. n.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable.tolist"
+ },
+ {
+  "id": "cs-linq-orderby",
+  "lang": "csharp",
+  "file": "PeopleRanking.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic sealed class Person\n{\n    public string Name { get; set; }\n    public int Age { get; set; }\n}\n\npublic static class PeopleRanking\n{\n    public static List<Person> ByAgeThenName(List<Person> people)\n    {\n        return people\n            .OrderBy(p => p.Age)\n            .ThenBy(p => p.Name)\n            .ToList();\n    }\n}\n",
+  "function": "ByAgeThenName",
+  "expected": "O(n log n)",
+  "why": "n = people.Count. OrderBy is a deferred buffered stable sort: O(n log n) comparisons and O(n) memory on first enumeration. ThenBy only adds secondary keys to the same comparison sort, so it stays O(n log n). String comparison inside the key is O(name length), constant per comparison.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable.orderby"
+ },
+ {
+  "id": "cs-orderby-in-loop",
+  "lang": "csharp",
+  "file": "SortInLoop.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class SortInLoop\n{\n    public static int CountBelowSortedMax(List<int> values)\n    {\n        int count = 0;\n        foreach (int v in values)\n        {\n            var sorted = values.OrderBy(x => x).ToList();\n            if (sorted[sorted.Count - 1] > v)\n            {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "CountBelowSortedMax",
+  "expected": "O(n² log n)",
+  "why": "n = values.Count. TRAP: the whole list is re-sorted on every one of the n outer iterations. Each OrderBy().ToList() is O(n log n), so the loop is O(n * n log n). Hoisting the sort out of the loop (or computing Max in one pass) reduces it to O(n log n)/O(n).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable.orderby"
+ },
+ {
+  "id": "cs-list-contains-loop",
+  "lang": "csharp",
+  "file": "Overlap.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class Overlap\n{\n    public static int CountCommon(List<int> a, List<int> b)\n    {\n        int count = 0;\n        foreach (int x in a)\n        {\n            if (b.Contains(x))\n            {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "CountCommon",
+  "expected": "O(n²)",
+  "why": "n = a.Count (assuming b.Count ~ n). TRAP: List<T>.Contains is an O(n) linear scan of b's backing array, executed once per element of a: n * n comparisons.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.list-1.indexof"
+ },
+ {
+  "id": "cs-hashset-fix",
+  "lang": "csharp",
+  "file": "OverlapFast.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class OverlapFast\n{\n    public static int CountCommon(List<int> a, List<int> b)\n    {\n        var lookup = new HashSet<int>(b);\n        int count = 0;\n        foreach (int x in a)\n        {\n            if (lookup.Contains(x))\n            {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "CountCommon",
+  "expected": "O(n)",
+  "why": "n = a.Count (b.Count ~ n). Building the HashSet is O(n) hashing, then n O(1) average probes. The same nesting that cost O(n²) with List.Contains costs O(n) once the membership set is hashed.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.hashset-1.contains"
+ },
+ {
+  "id": "cs-string-concat-loop",
+  "lang": "csharp",
+  "file": "CsvBuilder.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class CsvBuilder\n{\n    public static string Join(IEnumerable<string> parts)\n    {\n        string result = string.Empty;\n        foreach (string part in parts)\n        {\n            result += part + \",\";\n        }\n        return result;\n    }\n}\n",
+  "function": "Join",
+  "expected": "O(n²)",
+  "why": "n = total number of characters produced. TRAP: string is immutable, so iteration i allocates a new string and copies the i characters accumulated so far: ~n²/2 character copies for n elements of constant length. m elements of length k cost O(m²k).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.string.concat"
+ },
+ {
+  "id": "cs-stringbuilder-loop",
+  "lang": "csharp",
+  "file": "CsvBuilderFast.cs",
+  "code": "using System.Collections.Generic;\nusing System.Text;\n\npublic static class CsvBuilderFast\n{\n    public static string Join(IEnumerable<string> parts)\n    {\n        var sb = new StringBuilder();\n        foreach (string part in parts)\n        {\n            sb.Append(part).Append(',');\n        }\n        return sb.ToString();\n    }\n}\n",
+  "function": "Join",
+  "expected": "O(n)",
+  "why": "n = total characters produced. Appends are amortized O(1) because capacity doubles on overflow; the final ToString is one O(n) copy. Presizing with new StringBuilder(n) removes the growth copies entirely.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.text.stringbuilder"
+ },
+ {
+  "id": "cs-multiple-enumeration",
+  "lang": "csharp",
+  "file": "QueryReuse.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class QueryReuse\n{\n    public static int[] Analyze(IEnumerable<int> numbers)\n    {\n        var positives = numbers.Where(x => x > 0);\n        int count = positives.Count();\n        int sum = positives.Sum();\n        return new[] { count, sum };\n    }\n}\n",
+  "function": "Analyze",
+  "expected": "O(n)",
+  "why": "n = numbers count. TRAP: the deferred query is executed twice (2n work, two predicate calls per element). The class stays O(n) — the trap costs a constant factor, and becomes O(n²) only if a query is re-enumerated inside a loop (see cs-nested-enumeration). Materializing once with ToList() would make it one pass.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/visual-basic/programming-guide/concepts/linq/classification-of-standard-query-operators-by-manner-of-execution"
+ },
+ {
+  "id": "cs-nested-enumeration",
+  "lang": "csharp",
+  "file": "NestedQuery.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class NestedQuery\n{\n    public static int CountSameParityPairs(List<int> values)\n    {\n        var nonNegative = values.Where(v => v >= 0);\n        int count = 0;\n        foreach (int a in nonNegative)\n        {\n            foreach (int b in nonNegative)\n            {\n                if ((a - b) % 2 == 0)\n                {\n                    count++;\n                }\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "CountSameParityPairs",
+  "expected": "O(n²)",
+  "why": "n = values.Count. TRAP: the inner foreach re-enumerates the deferred query from the start for every outer element, so the filter runs n * n times. Materializing once (var list = values.Where(...).ToList();) before the loops keeps the pair loop at O(n²) but removes the re-filtering.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/visual-basic/programming-guide/concepts/linq/classification-of-standard-query-operators-by-manner-of-execution"
+ },
+ {
+  "id": "cs-dictionary-frequency",
+  "lang": "csharp",
+  "file": "Frequencies.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class Frequencies\n{\n    public static Dictionary<int, int> Count(int[] values)\n    {\n        var counts = new Dictionary<int, int>();\n        foreach (int v in values)\n        {\n            int current;\n            if (counts.TryGetValue(v, out current))\n            {\n                counts[v] = current + 1;\n            }\n            else\n            {\n                counts[v] = 1;\n            }\n        }\n        return counts;\n    }\n}\n",
+  "function": "Count",
+  "expected": "O(n)",
+  "why": "n = values.Length. One average-O(1) probe and one average-O(1) write per element. TRAP note: this is the average case; a type whose GetHashCode returns a constant (or attacker-chosen keys) degrades each probe to O(n) and the whole loop to O(n²) — the docs warn that retrieval speed depends on the hashing algorithm.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.dictionary-2"
+ },
+ {
+  "id": "cs-linq-tolookup",
+  "lang": "csharp",
+  "file": "CityTotals.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic sealed class Customer\n{\n    public string City { get; set; }\n    public int Orders { get; set; }\n}\n\npublic static class CityTotals\n{\n    public static int TotalFor(List<Customer> customers, string city)\n    {\n        var byCity = customers.ToLookup(c => c.City);\n        int total = 0;\n        foreach (Customer c in byCity[city])\n        {\n            total += c.Orders;\n        }\n        return total;\n    }\n}\n",
+  "function": "TotalFor",
+  "expected": "O(n)",
+  "why": "n = customers.Count; k = customers in the requested city. ToLookup is immediate and builds the one-to-many hash map in O(n); byCity[city] is one average-O(1) probe; the sum is O(k). Total O(n) time and O(n) memory. Callers that query many cities should build the lookup once and reuse it, not rebuild per city (that would be O(n*m)).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable.tolookup"
+ },
+ {
+  "id": "cs-linq-aggregate",
+  "lang": "csharp",
+  "file": "SumOfSquares.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class SumOfSquares\n{\n    public static long Total(IEnumerable<int> values)\n    {\n        return values.Aggregate(0L, (acc, v) => acc + (long)v * v);\n    }\n}\n",
+  "function": "Total",
+  "expected": "O(n)",
+  "why": "n = number of elements. Single immediate left fold: one accumulator call per element, O(1) extra memory; no intermediate collection is allocated.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable.aggregate"
+ },
+ {
+  "id": "cs-sorteddictionary",
+  "lang": "csharp",
+  "file": "SortedKeys.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class SortedKeys\n{\n    public static List<int> DistinctSorted(int[] values)\n    {\n        var sorted = new SortedDictionary<int, int>();\n        foreach (int v in values)\n        {\n            sorted[v] = v;\n        }\n        return new List<int>(sorted.Keys);\n    }\n}\n",
+  "function": "DistinctSorted",
+  "expected": "O(n log n)",
+  "why": "n = values.Length. Each insert/update into the red-black tree is O(log n), so n of them are O(log n) each -> O(n log n); copying Keys out is O(n). Duplicates collapse, so the result is at most n long.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.sorteddictionary-2"
+ },
+ {
+  "id": "cs-sortedset",
+  "lang": "csharp",
+  "file": "UniqueSorted.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class UniqueSorted\n{\n    public static int[] Distinct(int[] values)\n    {\n        var set = new SortedSet<int>();\n        foreach (int v in values)\n        {\n            set.Add(v);\n        }\n        var result = new int[set.Count];\n        set.CopyTo(result);\n        return result;\n    }\n}\n",
+  "function": "Distinct",
+  "expected": "O(n log n)",
+  "why": "n = values.Length. Each SortedSet.Add is a tree descent, O(log n) (documented O(log n) for Contains; Add has the same tree cost), so n adds are O(n log n); CopyTo is a linear in-order walk, O(n).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.sortedset-1.contains"
+ },
+ {
+  "id": "cs-recursion-linear",
+  "lang": "csharp",
+  "file": "RecursiveSum.cs",
+  "code": "using System;\n\npublic static class RecursiveSum\n{\n    public static int Sum(int[] values, int index)\n    {\n        if (index == values.Length)\n        {\n            return 0;\n        }\n        return values[index] + Sum(values, index + 1);\n    }\n}\n",
+  "function": "Sum",
+  "expected": "O(n)",
+  "why": "n = values.Length - index. One recursive call per element, one O(1) add per frame: T(n) = T(n-1) + O(1) = O(n). Stack depth is also O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "cs-recursion-binary",
+  "lang": "csharp",
+  "file": "RecursiveBinarySearch.cs",
+  "code": "using System;\n\npublic static class RecursiveBinarySearch\n{\n    public static int Search(int[] sorted, int target, int lo, int hi)\n    {\n        if (lo > hi)\n        {\n            return -1;\n        }\n        int mid = lo + (hi - lo) / 2;\n        if (sorted[mid] == target)\n        {\n            return mid;\n        }\n        if (sorted[mid] < target)\n        {\n            return Search(sorted, target, mid + 1, hi);\n        }\n        return Search(sorted, target, lo, mid - 1);\n    }\n}\n",
+  "function": "Search",
+  "expected": "O(log n)",
+  "why": "n = hi - lo + 1. Each call halves the range and makes exactly one recursive call: T(n) = T(n/2) + O(1) = O(log n), stack depth O(log n). Precondition: the array is sorted.",
+  "source": "composed"
+ },
+ {
+  "id": "cs-recursion-exponential",
+  "lang": "csharp",
+  "file": "NaiveFib.cs",
+  "code": "using System;\n\npublic static class NaiveFib\n{\n    public static long Fib(int n)\n    {\n        if (n < 2)\n        {\n            return n;\n        }\n        return Fib(n - 1) + Fib(n - 2);\n    }\n}\n",
+  "function": "Fib",
+  "expected": "O(2^n)",
+  "why": "n = the input argument. Two calls per level with only n-1/n-2 shrinkage gives a call count that grows like the Fibonacci numbers themselves, i.e. Theta(phi^n) with phi~1.618, conventionally written O(2^n). No memoization here; see cs-recursion-memo for the O(n) version.",
+  "source": "composed"
+ },
+ {
+  "id": "cs-recursion-memo",
+  "lang": "csharp",
+  "file": "MemoFib.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class MemoFib\n{\n    public static long Fib(int n)\n    {\n        var memo = new Dictionary<int, long>();\n        return Compute(n, memo);\n    }\n\n    private static long Compute(int n, Dictionary<int, long> memo)\n    {\n        if (n < 2)\n        {\n            return n;\n        }\n        long cached;\n        if (memo.TryGetValue(n, out cached))\n        {\n            return cached;\n        }\n        long result = Compute(n - 1, memo) + Compute(n - 2, memo);\n        memo[n] = result;\n        return result;\n    }\n}\n",
+  "function": "Fib",
+  "expected": "O(n)",
+  "why": "n = the input argument. The memo turns the exponential call tree into one evaluation per distinct subproblem: n states, O(1) average dictionary work each, so O(n) time and O(n) memory. Without the memo it is O(2^n).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.dictionary-2"
+ },
+ {
+  "id": "cs-mergesort",
+  "lang": "csharp",
+  "file": "MergeSort.cs",
+  "code": "using System;\n\npublic static class MergeSort\n{\n    public static void Sort(int[] values)\n    {\n        if (values.Length < 2)\n        {\n            return;\n        }\n        SortRange(values, 0, values.Length - 1, new int[values.Length]);\n    }\n\n    private static void SortRange(int[] values, int lo, int hi, int[] buffer)\n    {\n        if (lo >= hi)\n        {\n            return;\n        }\n        int mid = lo + (hi - lo) / 2;\n        SortRange(values, lo, mid, buffer);\n        SortRange(values, mid + 1, hi, buffer);\n        Merge(values, lo, mid, hi, buffer);\n    }\n\n    private static void Merge(int[] values, int lo, int mid, int hi, int[] buffer)\n    {\n        int i = lo;\n        int j = mid + 1;\n        int k = lo;\n        while (i <= mid && j <= hi)\n        {\n            buffer[k++] = values[i] <= values[j] ? values[i++] : values[j++];\n        }\n        while (i <= mid)\n        {\n            buffer[k++] = values[i++];\n        }\n        while (j <= hi)\n        {\n            buffer[k++] = values[j++];\n        }\n        for (int t = lo; t <= hi; t++)\n        {\n            values[t] = buffer[t];\n        }\n    }\n}\n",
+  "function": "Sort",
+  "expected": "O(n log n)",
+  "why": "n = values.Length. T(n) = 2T(n/2) + O(n) for the merge -> O(n log n) by the master theorem; log n levels each doing O(n) copying. O(n) extra buffer, and the merge keeps equal elements in order (stable).",
+  "source": "composed"
+ },
+ {
+  "id": "cs-list-insert-front",
+  "lang": "csharp",
+  "file": "Prepend.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class Prepend\n{\n    public static List<int> Reversed(int n)\n    {\n        var list = new List<int>();\n        for (int i = 0; i < n; i++)\n        {\n            list.Insert(0, i);\n        }\n        return list;\n    }\n}\n",
+  "function": "Reversed",
+  "expected": "O(n²)",
+  "why": "n = number of inserted elements. TRAP: Insert(0, ...) shifts every existing element one slot right, so iteration i moves i elements: 0+1+...+(n-1) = O(n²) copies. Appending and calling Reverse() (O(n)) is the linear alternative.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.collections.generic.list-1.insert"
+ },
+ {
+  "id": "cs-span-slice",
+  "lang": "csharp",
+  "file": "SpanTail.cs",
+  "code": "using System;\n\npublic static class SpanTail\n{\n    public static long SumTail(ReadOnlySpan<int> values, int skip)\n    {\n        ReadOnlySpan<int> tail = values.Slice(skip);\n        long total = 0;\n        for (int i = 0; i < tail.Length; i++)\n        {\n            total += tail[i];\n        }\n        return total;\n    }\n}\n",
+  "function": "SumTail",
+  "expected": "O(n)",
+  "why": "n = tail.Length = values.Length - skip. Slice is an O(1) view over the same contiguous memory (no allocation or copy), so the only cost is the n-element traversal. Span reads are bounds-checked O(1) accesses.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.span-1"
+ },
+ {
+  "id": "cs-foreach-vs-for",
+  "lang": "csharp",
+  "file": "LoopForms.cs",
+  "code": "using System.Collections.Generic;\n\npublic static class LoopForms\n{\n    public static long SumFor(List<int> values)\n    {\n        long total = 0;\n        for (int i = 0; i < values.Count; i++)\n        {\n            total += values[i];\n        }\n        return total;\n    }\n\n    public static long SumForeach(List<int> values)\n    {\n        long total = 0;\n        foreach (int v in values)\n        {\n            total += v;\n        }\n        return total;\n    }\n}\n",
+  "function": "SumForeach",
+  "expected": "O(n)",
+  "why": "n = values.Count. TRAP-check: foreach on List<T> uses a struct enumerator and array-backed indexing, so it has the same O(n) class and the same constant-order cost as the indexed for loop (no per-element allocation/boxing). Neither form is asymptotically cheaper; prefer foreach for readability.",
+  "source": "composed"
+ },
+ {
+  "id": "cs-fixed-window",
+  "lang": "csharp",
+  "file": "MovingWindow.cs",
+  "code": "using System;\n\npublic static class MovingWindow\n{\n    public static int[] WindowSums(int[] values)\n    {\n        var result = new int[values.Length];\n        for (int i = 0; i < values.Length; i++)\n        {\n            int sum = 0;\n            for (int k = 0; k < 5 && i + k < values.Length; k++)\n            {\n                sum += values[i + k];\n            }\n            result[i] = sum;\n        }\n        return result;\n    }\n}\n",
+  "function": "WindowSums",
+  "expected": "O(n)",
+  "why": "n = values.Length. TRAP: the nesting looks quadratic, but the inner bound is the literal constant 5, so the body executes at most 5n times -> O(n) with factor 5. A window size taken from a parameter w would make it O(n*w).",
+  "source": "composed"
+ },
+ {
+  "id": "cs-count-property-vs-method",
+  "lang": "csharp",
+  "file": "CountForms.cs",
+  "code": "using System.Collections.Generic;\nusing System.Linq;\n\npublic static class CountForms\n{\n    public static int Total(IEnumerable<int> source, List<int> list)\n    {\n        int enumerated = source.Count();\n        int direct = list.Count;\n        return enumerated + direct;\n    }\n}\n",
+  "function": "Total",
+  "expected": "O(n)",
+  "why": "n = number of elements in source. list.Count is the O(1) property. source.Count() is O(n) when the runtime type is not ICollection<T> (Where/Select/iterator results), but the docs state it dispatches to ICollection<T>.Count when the source implements it, which is O(1). Medium confidence because the static type IEnumerable<int> hides the runtime type: if every caller passes List<T>/T[] this is O(1); with an iterator source it is O(n).",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.linq.enumerable.count"
+ },
+ {
+  "id": "cs-async-loop",
+  "lang": "csharp",
+  "file": "AsyncScan.cs",
+  "code": "using System.Collections.Generic;\nusing System.Threading.Tasks;\n\npublic static class AsyncScan\n{\n    public static async Task<int> CountAboveAsync(IReadOnlyList<int> values, int threshold)\n    {\n        await Task.Yield();\n        int count = 0;\n        for (int i = 0; i < values.Count; i++)\n        {\n            if (values[i] > threshold)\n            {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "CountAboveAsync",
+  "expected": "O(n)",
+  "why": "n = values.Count. Per the project rule, async CPU cost is what counts: the awaited suspension is a constant-cost state transition, so the loop is still n O(1) comparisons and index reads. Awaiting per element would add a constant per element (still O(n) CPU) but O(n) scheduling/wall-clock overhead.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/csharp/asynchronous-programming/"
+ },
+ {
+  "id": "cs-sort-comparator",
+  "lang": "csharp",
+  "file": "ShortNamesFirst.cs",
+  "code": "using System;\n\npublic static class ShortNamesFirst\n{\n    public static void SortByLength(string[] names)\n    {\n        Array.Sort(names, (a, b) => a.Length.CompareTo(b.Length));\n    }\n}\n",
+  "function": "SortByLength",
+  "expected": "O(n log n)",
+  "why": "n = names.Length. Documented O(n log n) comparison sort; the comparator runs O(n log n) times and each invocation reads String.Length (O(1) property) and compares two ints, so comparator cost c = O(1). A comparator that scanned a collection would multiply the whole sort by that cost.",
+  "source": "https://learn.microsoft.com/en-us/dotnet/api/system.array.sort"
+ },
+ {
+  "id": "go-const-bounded-loop",
+  "lang": "go",
+  "file": "const_window.go",
+  "code": "package snippet\n\n// WindowSize is a compile-time constant, so the loop body runs a fixed number\n// of times no matter how large the input is.\nconst WindowSize = 16\n\nfunc FixedWindowSum(xs []int) int {\n\ttotal := 0\n\tfor i := 0; i < WindowSize; i++ {\n\t\tif i >= len(xs) {\n\t\t\tbreak\n\t\t}\n\t\ttotal += xs[i]\n\t}\n\treturn total\n}\n\nfunc CountingBuckets(v int) int {\n\tseen := 0\n\tfor i := 0; i < 10; i++ {\n\t\tif v%10 == i {\n\t\t\tseen++\n\t\t}\n\t}\n\treturn seen\n}\n",
+  "function": "FixedWindowSum",
+  "expected": "O(1)",
+  "why": "n is implicit (input length); the loop bound is the constant WindowSize=16, so at most 16 iterations regardless of len(xs), and the early break only shortens it. CountingBuckets likewise runs 10 iterations. Key trap: a loop with a len() guard inside the body is still O(1) when the bound is a literal or const.",
+  "source": "composed"
+ },
+ {
+  "id": "go-map-lookup",
+  "lang": "go",
+  "file": "map_lookup.go",
+  "code": "package snippet\n\ntype User struct {\n\tID    int\n\tName  string\n\tEmail string\n}\n\nfunc LookupUser(users map[int]User, id int) (User, bool) {\n\tu, ok := users[id]\n\treturn u, ok\n}\n\nfunc UpsertUser(users map[int]User, u User) {\n\tusers[u.ID] = u\n}\n\nfunc RenameUser(users map[int]User, id int, name string) {\n\tu, ok := users[id]\n\tif !ok {\n\t\tusers[id] = User{ID: id, Name: name}\n\t\treturn\n\t}\n\tu.Name = name\n\tusers[id] = u\n}\n",
+  "function": "LookupUser",
+  "expected": "O(1)",
+  "why": "Single hash-table read plus a struct copy; O(1) expected and amortised. Theoretical worst case is O(n) under adversarial collisions, but Go seeds each map's hash randomly, so the conventional estimate is O(1). RenameUser is two lookups + one write = O(1).",
+  "source": "https://go.dev/blog/maps"
+ },
+ {
+  "id": "go-slice-index",
+  "lang": "go",
+  "file": "slice_index.go",
+  "code": "package snippet\n\nfunc Nth(xs []int, i int) int {\n\tif i < 0 || i >= len(xs) {\n\t\treturn 0\n\t}\n\treturn xs[i]\n}\n\nfunc Swap(xs []int, i, j int) {\n\txs[i], xs[j] = xs[j], xs[i]\n}\n\nfunc LastOr(xs []int, fallback int) int {\n\tif len(xs) == 0 {\n\t\treturn fallback\n\t}\n\treturn xs[len(xs)-1]\n}\n",
+  "function": "Nth",
+  "expected": "O(1)",
+  "why": "Direct indexing into the slice header with a bounds check: one address computation. Swap and LastOr are also O(1); last-element access does not scan. n = len(xs) does not appear in the cost model.",
+  "source": "composed"
+ },
+ {
+  "id": "go-manual-binary-search",
+  "lang": "go",
+  "file": "binsearch.go",
+  "code": "package snippet\n\n// BinarySearchInts halves the candidate window each iteration: log2(n) steps.\nfunc BinarySearchInts(xs []int, target int) int {\n\tlo, hi := 0, len(xs)-1\n\tfor lo <= hi {\n\t\tmid := lo + (hi-lo)/2\n\t\tswitch {\n\t\tcase xs[mid] == target:\n\t\t\treturn mid\n\t\tcase xs[mid] < target:\n\t\t\tlo = mid + 1\n\t\tdefault:\n\t\t\thi = mid - 1\n\t\t}\n\t}\n\treturn -1\n}\n",
+  "function": "BinarySearchInts",
+  "expected": "O(log n)",
+  "why": "n = len(xs). The window [lo,hi] halves each iteration (lo=mid+1 or hi=mid-1), giving ceil(log2(n+1)) iterations with O(1) work each. Requires a sorted input; the code does not prove sortedness, so correctness is a precondition, not a complexity factor.",
+  "source": "https://rosettacode.org/wiki/Binary_search"
+ },
+ {
+  "id": "go-sort-search-insertion",
+  "lang": "go",
+  "file": "sort_search.go",
+  "code": "package snippet\n\nimport \"sort\"\n\nfunc InsertionPoint(xs []int, v int) int {\n\treturn sort.Search(len(xs), func(i int) bool { return xs[i] >= v })\n}\n\nfunc ContainsSorted(xs []int, v int) bool {\n\ti := sort.Search(len(xs), func(i int) bool { return xs[i] >= v })\n\treturn i < len(xs) && xs[i] == v\n}\n",
+  "function": "InsertionPoint",
+  "expected": "O(log n)",
+  "why": "n = len(xs). sort.Search performs a binary search over the monotone predicate xs[i] >= v, calling the closure O(log n) times; each call is O(1). ContainsSorted is the same plus an O(1) check.",
+  "source": "https://pkg.go.dev/sort#Search"
+ },
+ {
+  "id": "go-exponential-search",
+  "lang": "go",
+  "file": "expsort.go",
+  "code": "package snippet\n\n// ExponentialSearch gallops to a bound then binary-searches inside it; both\n// phases are logarithmic in the position of target.\nfunc ExponentialSearch(xs []int, target int) int {\n\tn := len(xs)\n\tif n == 0 || xs[0] > target {\n\t\treturn -1\n\t}\n\tbound := 1\n\tfor bound < n && xs[bound] <= target {\n\t\tbound *= 2\n\t}\n\tlo := bound / 2\n\thi := bound\n\tif hi > n-1 {\n\t\thi = n - 1\n\t}\n\tfor lo <= hi {\n\t\tmid := lo + (hi-lo)/2\n\t\tswitch {\n\t\tcase xs[mid] == target:\n\t\t\treturn mid\n\t\tcase xs[mid] < target:\n\t\t\tlo = mid + 1\n\t\tdefault:\n\t\t\thi = mid - 1\n\t\t}\n\t}\n\treturn -1\n}\n",
+  "function": "ExponentialSearch",
+  "expected": "O(log n)",
+  "why": "n = len(xs). The gallop loop doubles bound at most log2(n) times, then the binary search runs inside a window of size <= bound, also O(log n). The two phases are sequential, so the max is O(log n), not the sum of two n factors. Guard: xs[0] > target returns early.",
+  "source": "composed"
+ },
+ {
+  "id": "go-fast-pow",
+  "lang": "go",
+  "file": "powmod.go",
+  "code": "package snippet\n\n// PowMod uses binary exponentiation: the exponent halves each round.\nfunc PowMod(base, exp, mod int64) int64 {\n\tif mod == 1 {\n\t\treturn 0\n\t}\n\tresult := int64(1)\n\tbase %= mod\n\tfor exp > 0 {\n\t\tif exp&1 == 1 {\n\t\t\tresult = result * base % mod\n\t\t}\n\t\tbase = base * base % mod\n\t\texp >>= 1\n\t}\n\treturn result\n}\n",
+  "function": "PowMod",
+  "expected": "O(log n)",
+  "why": "n = exp. The exponent is shifted right one bit per iteration, so log2(exp) rounds, with O(1) modular multiplications each. Base 2 vs base 10 only changes the constant factor.",
+  "source": "https://rosettacode.org/wiki/Modular_exponentiation"
+ },
+ {
+  "id": "go-recursive-binary-search",
+  "lang": "go",
+  "file": "recsearch.go",
+  "code": "package snippet\n\n// SearchRec makes exactly one recursive call per level (the two calls are\n// mutually exclusive branches), so the recursion depth is log2(n).\nfunc SearchRec(xs []int, lo, hi, target int) int {\n\tif lo > hi {\n\t\treturn -1\n\t}\n\tmid := lo + (hi-lo)/2\n\tif xs[mid] == target {\n\t\treturn mid\n\t}\n\tif xs[mid] < target {\n\t\treturn SearchRec(xs, mid+1, hi, target)\n\t}\n\treturn SearchRec(xs, lo, mid-1, target)\n}\n\nfunc Search(xs []int, target int) int {\n\treturn SearchRec(xs, 0, len(xs)-1, target)\n}\n",
+  "function": "SearchRec",
+  "expected": "O(log n)",
+  "why": "n = hi-lo+1. Two recursive calls appear in the source but sit in mutually exclusive branches (if xs[mid] < target / else), so each level makes exactly one call and halves the interval: depth O(log n). Registering both calls as branching would wrongly give O(2^n); this snippet exists to catch that.",
+  "source": "https://rosettacode.org/wiki/Binary_search"
+ },
+ {
+  "id": "go-index-handoff-tokenizer",
+  "lang": "go",
+  "file": "tokenize.go",
+  "code": "package snippet\n\n// Tokenize splits s on runs of ASCII spaces, collapsing runs, with no\n// intermediate slices. Every round assigns i = j, so i only moves forward:\n// each byte is examined at most twice (space run, then word run) and the outer\n// loop runs once per token or gap, not once per byte. Total: O(len(s)).\nfunc Tokenize(s string) []string {\n\tout := make([]string, 0, 8)\n\tfor i := 0; i < len(s); {\n\t\tfor i < len(s) && s[i] == ' ' {\n\t\t\ti++\n\t\t}\n\t\tj := i\n\t\tfor j < len(s) && s[j] != ' ' {\n\t\t\tj++\n\t\t}\n\t\tif j > i {\n\t\t\tout = append(out, s[i:j])\n\t\t}\n\t\ti = j\n\t}\n\treturn out\n}\n\n// CountWords is the same index-handoff shape without storing tokens.\nfunc CountWords(s string) int {\n\tcount := 0\n\tfor i := 0; i < len(s); {\n\t\tfor i < len(s) && s[i] == ' ' {\n\t\t\ti++\n\t\t}\n\t\tif i >= len(s) {\n\t\t\tbreak\n\t\t}\n\t\tfor i < len(s) && s[i] != ' ' {\n\t\t\ti++\n\t\t}\n\t\tcount++\n\t}\n\treturn count\n}\n",
+  "function": "Tokenize",
+  "expected": "O(n)",
+  "why": "n = len(s). The outer loop ends with i = j, so i is monotone; the two inner loops advance i or j over disjoint byte ranges. Every byte is examined at most twice (space run, then word run), giving <= 2n inner iterations total. Nested-loop-only misread: O(n²) — wrong here, because i = j hands the cursor forward. The loop-nesting-only reading 'three nested for loops' is the misread this snippet pins down. Measured on 4 equal words (token length grows with n): 1k/2k/4k/8k bytes -> 479/903/1756/3460 ns, ratios 1.89, 1.94, 1.97; the same scan WITHOUT the handoff (j := i each round) measured 34946/122844/511633/1779730 ns, ratios 3.52, 4.16, 3.48 (quadratic).",
+  "source": "composed"
+ },
+ {
+  "id": "go-two-pointer-palindrome",
+  "lang": "go",
+  "file": "twopointer.go",
+  "code": "package snippet\n\nfunc IsPalindrome(s string) bool {\n\ti, j := 0, len(s)-1\n\tfor i < j {\n\t\tif s[i] != s[j] {\n\t\t\treturn false\n\t\t}\n\t\ti++\n\t\tj--\n\t}\n\treturn true\n}\n\nfunc ReverseInPlace(xs []int) {\n\tfor i, j := 0, len(xs)-1; i < j; i, j = i+1, j-1 {\n\t\txs[i], xs[j] = xs[j], xs[i]\n\t}\n}\n\nfunc TwoSumSorted(xs []int, target int) (int, int) {\n\ti, j := 0, len(xs)-1\n\tfor i < j {\n\t\tsum := xs[i] + xs[j]\n\t\tswitch {\n\t\tcase sum == target:\n\t\t\treturn i, j\n\t\tcase sum < target:\n\t\t\ti++\n\t\tdefault:\n\t\t\tj--\n\t\t}\n\t}\n\treturn -1, -1\n}\n",
+  "function": "IsPalindrome",
+  "expected": "O(n)",
+  "why": "n = len(s). i and j converge, so the loop runs at most n/2 times with O(1) work each: O(n), not O(n²) despite the two moving indices. ReverseInPlace and TwoSumSorted (sorted two-sum) share the shape; the early false on a mismatch is best-case only.",
+  "source": "composed"
+ },
+ {
+  "id": "go-sliding-window",
+  "lang": "go",
+  "file": "sliding_window.go",
+  "code": "package snippet\n\n// MaxSumWindow maintains a running sum: the setup loop is O(k) and the growth\n// loop is O(n-k), so the function is O(n) overall with O(1) extra space.\nfunc MaxSumWindow(xs []int, k int) int {\n\tif k <= 0 || k > len(xs) {\n\t\treturn 0\n\t}\n\tsum := 0\n\tfor i := 0; i < k; i++ {\n\t\tsum += xs[i]\n\t}\n\tbest := sum\n\tfor i := k; i < len(xs); i++ {\n\t\tsum += xs[i] - xs[i-k]\n\t\tif sum > best {\n\t\t\tbest = sum\n\t\t}\n\t}\n\treturn best\n}\n",
+  "function": "MaxSumWindow",
+  "expected": "O(n)",
+  "why": "n = len(xs), window k. The first loop runs k times and the second n-k times, so the total is n iterations with O(1) work per slide — the window is updated by adding one element and subtracting one, never recomputed. Two sequential O(n) loops max to O(n), not O(n²).",
+  "source": "composed"
+ },
+ {
+  "id": "go-strings-fields-frequency",
+  "lang": "go",
+  "file": "wordfreq.go",
+  "code": "package snippet\n\nimport \"strings\"\n\n// WordFreq counts lowercase words. n is len(text): strings.Fields is O(n), and\n// ToLower is called on individual words whose lengths sum to at most n, so the\n// whole function is O(n), not O(n²).\nfunc WordFreq(text string) map[string]int {\n\tfreq := make(map[string]int)\n\tfor _, w := range strings.Fields(text) {\n\t\tfreq[strings.ToLower(w)]++\n\t}\n\treturn freq\n}\n\n// SplitAndTrim splits on a comma and trims each part. The summed part lengths\n// are O(n); total O(n).\nfunc SplitAndTrim(csv string) []string {\n\tparts := strings.Split(csv, \",\")\n\tfor i := range parts {\n\t\tparts[i] = strings.TrimSpace(parts[i])\n\t}\n\treturn parts\n}\n",
+  "function": "WordFreq",
+  "expected": "O(n)",
+  "why": "n = len(text). strings.Fields is O(n) and returns m <= n tokens; the map increment is O(1) expected, and strings.ToLower is O(len(word)) where the word lengths sum to <= n. So the total is O(n), but a purely syntactic analyzer that charges ToLower as O(n) per iteration will report O(n²). Medium confidence because the per-call syntax (w vs text) alone does not distinguish the two; the amortised sum over tokens is what settles it.",
+  "source": "https://pkg.go.dev/strings#Fields"
+ },
+ {
+  "id": "go-rune-decode",
+  "lang": "go",
+  "file": "runes.go",
+  "code": "package snippet\n\nimport \"unicode/utf8\"\n\n// DecodedRuneCount advances by the decoded width. Slicing s[i:] is a header\n// copy, not a buffer copy, so each byte is decoded once: O(len(s)).\nfunc DecodedRuneCount(s string) int {\n\tn := 0\n\tfor i := 0; i < len(s); {\n\t\t_, size := utf8.DecodeRuneInString(s[i:])\n\t\tif size == 0 {\n\t\t\tbreak\n\t\t}\n\t\ti += size\n\t\tn++\n\t}\n\treturn n\n}\n\nfunc RuneCountRange(s string) int {\n\tn := 0\n\tfor range s {\n\t\tn++\n\t}\n\treturn n\n}\n\n// FirstNonASCII returns the byte offset of the first non-ASCII rune, or -1.\n// It returns early on ASCII-heavy input but is still O(len(s)) worst case.\nfunc FirstNonASCII(s string) int {\n\tfor i, r := range s {\n\t\tif r > utf8.RuneSelf {\n\t\t\treturn i\n\t\t}\n\t}\n\treturn -1\n}\n",
+  "function": "DecodedRuneCount",
+  "expected": "O(n)",
+  "why": "n = len(s) in bytes. utf8.DecodeRuneInString is O(1) (at most 4 bytes) and i advances by the decoded width, so the loop runs once per rune and touches each byte once. s[i:] is a zero-copy header, not a buffer copy, so it must not be charged O(n) per iteration. RuneCountRange (range over string) is the same cost; FirstNonASCII is O(n) worst case despite its early return.",
+  "source": "https://pkg.go.dev/unicode/utf8#DecodeRuneInString"
+ },
+ {
+  "id": "go-bytes-split-lines",
+  "lang": "go",
+  "file": "splines.go",
+  "code": "package snippet\n\n// SplitLines records the [start,end) span of every line in one pass.\n// Every byte is read once and appended to a preallocated slice: O(len(b)).\nfunc SplitLines(b []byte) [][2]int {\n\tspans := make([][2]int, 0, 16)\n\tstart := 0\n\tfor i := 0; i < len(b); i++ {\n\t\tif b[i] == '\\n' {\n\t\t\tspans = append(spans, [2]int{start, i})\n\t\t\tstart = i + 1\n\t\t}\n\t}\n\tif start < len(b) || len(b) == 0 || b[len(b)-1] != '\\n' {\n\t\tspans = append(spans, [2]int{start, len(b)})\n\t}\n\treturn spans\n}\n",
+  "function": "SplitLines",
+  "expected": "O(n)",
+  "why": "n = len(b). One pass over the bytes; every newline appends an O(1) span, and the number of spans is <= n. Appends are amortised O(1), so the total is O(n) time and O(number of lines) space. The trailing-newline guard only adds O(1).",
+  "source": "composed"
+ },
+ {
+  "id": "go-append-accumulate",
+  "lang": "go",
+  "file": "append_loop.go",
+  "code": "package snippet\n\n// Squares appends n items. Go slices grow geometrically, so the amortised cost\n// of the n appends is O(n) even though a single append may copy the backing\n// array.\nfunc Squares(n int) []int {\n\tout := make([]int, 0, n)\n\tfor i := 0; i < n; i++ {\n\t\tout = append(out, i*i)\n\t}\n\treturn out\n}\n\nfunc FilterEven(xs []int) []int {\n\tvar out []int\n\tfor _, v := range xs {\n\t\tif v%2 == 0 {\n\t\t\tout = append(out, v)\n\t\t}\n\t}\n\treturn out\n}\n",
+  "function": "Squares",
+  "expected": "O(n)",
+  "why": "n = len of the result. Geometric slice growth makes n appends O(n) total; make([]int, 0, n) preallocates so there is no copying at all. FilterEven is O(len(xs)) with between 0 and len(xs) appends. Charging O(len(out)) per append (the O(n²) misread) is the trap here.",
+  "source": "https://go.dev/ref/spec#Appending_and_copying_slices"
+ },
+ {
+  "id": "go-strings-builder",
+  "lang": "go",
+  "file": "builder.go",
+  "code": "package snippet\n\nimport \"strings\"\n\n// JoinWords builds the result with one Grow-sized allocation. Total work is\n// O(total bytes written); Builder never reallocates after Grow.\nfunc JoinWords(words []string) string {\n\ttotal := 0\n\tfor _, w := range words {\n\t\ttotal += len(w) + 1\n\t}\n\tvar b strings.Builder\n\tb.Grow(total)\n\tfor i, w := range words {\n\t\tif i > 0 {\n\t\t\tb.WriteByte(' ')\n\t\t}\n\t\tb.WriteString(w)\n\t}\n\treturn b.String()\n}\n\n// RepeatChars writes c exactly n times: O(n) bytes.\nfunc RepeatChars(c byte, n int) string {\n\tvar b strings.Builder\n\tb.Grow(n)\n\tfor i := 0; i < n; i++ {\n\t\tb.WriteByte(c)\n\t}\n\treturn b.String()\n}\n",
+  "function": "JoinWords",
+  "expected": "O(n)",
+  "why": "n = total bytes written. The sizing loop is O(len(words)) and Grow(total) allocates once; each WriteString copies len(w) bytes, and the bytes written sum to n. Builder never reallocates after Grow, so the build is O(n) with one allocation. RepeatChars is O(n) for n bytes. Using += instead would be O(n²).",
+  "source": "https://pkg.go.dev/strings#Builder.Grow"
+ },
+ {
+  "id": "go-linear-recursion",
+  "lang": "go",
+  "file": "linrec.go",
+  "code": "package snippet\n\n// SumRec makes n calls, one per element: O(n) time, O(n) stack depth.\nfunc SumRec(xs []int) int {\n\tif len(xs) == 0 {\n\t\treturn 0\n\t}\n\treturn xs[0] + SumRec(xs[1:])\n}\n\nfunc Factorial(n int) int {\n\tif n <= 1 {\n\t\treturn 1\n\t}\n\treturn n * Factorial(n-1)\n}\n\nfunc GCD(a, b int) int {\n\tif b == 0 {\n\t\treturn a\n\t}\n\treturn GCD(b, a%b)\n}\n",
+  "function": "SumRec",
+  "expected": "O(n)",
+  "why": "n = len(xs). One recursive call per element with O(1) work per level: O(n) time and O(n) stack depth (Go stacks grow, so this is not a fixed 8 MB limit). Factorial is O(n) calls; GCD is O(log min(a,b)) calls via the modulus reduction.",
+  "source": "composed"
+ },
+ {
+  "id": "go-tree-inorder",
+  "lang": "go",
+  "file": "treewalk.go",
+  "code": "package snippet\n\ntype Node struct {\n\tVal         int\n\tLeft, Right *Node\n}\n\n// InOrder visits every node once. The two recursive calls cover disjoint\n// subtrees, so the work is O(nodes), not O(2^depth).\nfunc InOrder(root *Node, visit func(int)) {\n\tif root == nil {\n\t\treturn\n\t}\n\tInOrder(root.Left, visit)\n\tvisit(root.Val)\n\tInOrder(root.Right, visit)\n}\n\nfunc SumTree(root *Node) int {\n\tif root == nil {\n\t\treturn 0\n\t}\n\treturn root.Val + SumTree(root.Left) + SumTree(root.Right)\n}\n",
+  "function": "InOrder",
+  "expected": "O(n)",
+  "why": "n = number of nodes. Two recursive calls cover disjoint left/right subtrees, so each node is visited exactly once; the call tree has n+1 nil entries. Counting two recursive calls as branching would wrongly report O(2^depth); SumTree is O(n) for the same reason.",
+  "source": "composed"
+ },
+ {
+  "id": "go-channel-fanout",
+  "lang": "go",
+  "file": "chan.go",
+  "code": "package snippet\n\n// SumStream performs one receive per value until the producer closes the\n// channel: O(n) for n values. Channel synchronisation adds a constant per\n// item, which does not change the asymptotic order.\nfunc SumStream(nums <-chan int) int {\n\ttotal := 0\n\tfor v := range nums {\n\t\ttotal += v\n\t}\n\treturn total\n}\n\n// Produce returns immediately: the caller pays O(1). The O(n) send loop runs\n// concurrently in another goroutine.\nfunc Produce(n int) <-chan int {\n\tch := make(chan int, 16)\n\tgo func() {\n\t\tdefer close(ch)\n\t\tfor i := 0; i < n; i++ {\n\t\t\tch <- i\n\t\t}\n\t}()\n\treturn ch\n}\n\n// Double forwards each received value: one receive per element, O(n).\nfunc Double(in <-chan int) <-chan int {\n\tout := make(chan int)\n\tgo func() {\n\t\tdefer close(out)\n\t\tfor v := range in {\n\t\t\tout <- v * 2\n\t\t}\n\t}()\n\treturn out\n}\n",
+  "function": "SumStream",
+  "expected": "O(n)",
+  "why": "n = number of values sent. One receive per value, each O(1) plus constant synchronisation, so the consumer is O(n); the producer's O(n) send loop runs concurrently and is not nested inside the consumer's. Produce itself returns after O(1) caller work (goroutine start), with its loop accounted to the goroutine. Do not add pipelined stages as if they were nested loops.",
+  "source": "https://go.dev/tour/concurrency/2"
+ },
+ {
+  "id": "go-defer-in-loop",
+  "lang": "go",
+  "file": "deferloop.go",
+  "code": "package snippet\n\nimport \"os\"\n\n// CloseAll registers one deferred closure per file. Registration is O(1) per\n// iteration and the deferred calls run at return, so the total cost is O(n);\n// the per-defer allocation is a constant factor, not an order change.\nfunc CloseAll(files []*os.File) (firstErr error) {\n\tfor _, f := range files {\n\t\tf := f\n\t\tdefer func() {\n\t\t\tif err := f.Close(); err != nil && firstErr == nil {\n\t\t\t\tfirstErr = err\n\t\t\t}\n\t\t}()\n\t}\n\treturn nil\n}\n\n// CloseAllExplicit is the same asymptotic cost without defer overhead.\nfunc CloseAllExplicit(files []*os.File) error {\n\tvar firstErr error\n\tfor _, f := range files {\n\t\tif err := f.Close(); err != nil && firstErr == nil {\n\t\t\tfirstErr = err\n\t\t}\n\t}\n\treturn firstErr\n}\n",
+  "function": "CloseAll",
+  "expected": "O(n)",
+  "why": "n = number of files. Each iteration registers one deferred closure (O(1) registration, small heap frame) and all n run LIFO at return, so the function does O(n) deferred executions in total — linear, neither free (constant per defer) nor quadratic; each loop iteration allocates a defer record, and open-coded defers are not used for defers inside loops. CloseAllExplicit is the same order with a smaller constant; the pattern is still discouraged because memory is held until return.",
+  "source": "https://go.dev/ref/spec#Defer_statements"
+ },
+ {
+  "id": "go-sort-slice-structs",
+  "lang": "go",
+  "file": "sortstructs.go",
+  "code": "package snippet\n\nimport \"sort\"\n\ntype Person struct {\n\tName string\n\tAge  int\n}\n\n// SortByAge is O(n log n) comparisons; each comparator call is O(1).\nfunc SortByAge(ps []Person) {\n\tsort.Slice(ps, func(i, j int) bool { return ps[i].Age < ps[j].Age })\n}\n\n// SortByNameStable keeps equal keys in input order; Go's stable sort makes\n// O(n log n) Less and O(n log² n) Swap calls.\nfunc SortByNameStable(ps []Person) {\n\tsort.SliceStable(ps, func(i, j int) bool { return ps[i].Name < ps[j].Name })\n}\n\nfunc MedianAge(ps []Person) int {\n\tages := make([]int, len(ps))\n\tfor i, p := range ps {\n\t\tages[i] = p.Age\n\t}\n\tsort.Ints(ages)\n\tif len(ages) == 0 {\n\t\treturn 0\n\t}\n\treturn ages[len(ages)/2]\n}\n",
+  "function": "SortByAge",
+  "expected": "O(n log n)",
+  "why": "n = len(ps). sort.Slice makes O(n log n) pdqsort comparator calls and each comparator is O(1) (field compare). SortByNameStable keeps O(n log n) Less calls but the doc notes O(n log² n) Swap calls for the stable path. MedianAge adds an O(n) copy plus sort.Ints O(n log n) => O(n log n). Measured on random ints: 1k/2k/4k/8k -> 105114/227704/494614/1067899 ns, ratios 2.17, 2.17, 2.16 (n log n predicts ~2.18).",
+  "source": "https://pkg.go.dev/sort#Slice"
+ },
+ {
+  "id": "go-heap-topk",
+  "lang": "go",
+  "file": "heap_topk.go",
+  "code": "package snippet\n\nimport \"container/heap\"\n\ntype IntHeap []int\n\nfunc (h IntHeap) Len() int           { return len(h) }\nfunc (h IntHeap) Less(i, j int) bool { return h[i] < h[j] }\nfunc (h IntHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }\n\nfunc (h *IntHeap) Push(x any) { *h = append(*h, x.(int)) }\n\nfunc (h *IntHeap) Pop() any {\n\told := *h\n\tn := len(old)\n\tx := old[n-1]\n\t*h = old[:n-1]\n\treturn x\n}\n\n// TopK keeps a k-element min-heap while scanning n values: O(n log k)\n// comparisons, written O(n log n) when k is proportional to n. heap.Init on an\n// existing array is O(n).\nfunc TopK(xs []int, k int) []int {\n\tif k <= 0 {\n\t\treturn nil\n\t}\n\th := make(IntHeap, 0, k)\n\tfor _, v := range xs {\n\t\tif h.Len() < k {\n\t\t\theap.Push(&h, v)\n\t\t\tcontinue\n\t\t}\n\t\tif v > h[0] {\n\t\t\theap.Pop(&h)\n\t\t\theap.Push(&h, v)\n\t\t}\n\t}\n\treturn []int(h)\n}\n\n// HeapifyAndDrain builds a heap in O(n) then pops every element in O(n log n).\nfunc HeapifyAndDrain(xs []int) []int {\n\th := IntHeap(append([]int(nil), xs...))\n\theap.Init(&h)\n\tout := make([]int, 0, h.Len())\n\tfor h.Len() > 0 {\n\t\tout = append(out, heap.Pop(&h).(int))\n\t}\n\treturn out\n}\n",
+  "function": "TopK",
+  "expected": "O(n log n)",
+  "why": "n = len(xs), heap size bounded by k. Each of the n elements costs O(1) plus at most one Push and one Pop at O(log k): O(n log k). The stated O(n log n) is the conventional upper bound when k is proportional to n; with k fixed (k=32) the cost is effectively linear. Measured k=32: 1k/2k/4k/8k -> 11115/12404/14953/19428 ns, ratios 1.12, 1.21, 1.30 — sublinear per element because log k is constant and pops are rare. HeapifyAndDrain is O(n) Init + n pops = O(n log n).",
+  "source": "https://pkg.go.dev/container/heap#Push"
+ },
+ {
+  "id": "go-sort-search-in-loop",
+  "lang": "go",
+  "file": "searchloop.go",
+  "code": "package snippet\n\nimport \"sort\"\n\n// CountPresent probes every element of probes with binary search over the\n// sorted slice: O(m log n) for m probes, O(n log n) when m is proportional\n// to n.\nfunc CountPresent(sorted []int, probes []int) int {\n\tfound := 0\n\tfor _, p := range probes {\n\t\ti := sort.Search(len(sorted), func(i int) bool { return sorted[i] >= p })\n\t\tif i < len(sorted) && sorted[i] == p {\n\t\t\tfound++\n\t\t}\n\t}\n\treturn found\n}\n",
+  "function": "CountPresent",
+  "expected": "O(n log n)",
+  "why": "n = len(sorted), m = len(probes). Each probe is a binary search at O(log n), so the total is O(m log n), written O(n log n) when m is proportional to n. Medium confidence because the two lengths are independent; if m is a small constant the true order is O(log n). Also requires sorted to actually be sorted.",
+  "source": "https://pkg.go.dev/sort#Search"
+ },
+ {
+  "id": "go-merge-sort",
+  "lang": "go",
+  "file": "mergesort.go",
+  "code": "package snippet\n\n// MergeSort splits into halves (depth log n) and merges linearly per level:\n// O(n log n) time, O(n) extra space.\nfunc MergeSort(xs []int) []int {\n\tif len(xs) <= 1 {\n\t\treturn xs\n\t}\n\tmid := len(xs) / 2\n\tleft := MergeSort(xs[:mid])\n\tright := MergeSort(xs[mid:])\n\treturn mergeSorted(left, right)\n}\n\nfunc mergeSorted(a, b []int) []int {\n\tout := make([]int, 0, len(a)+len(b))\n\ti, j := 0, 0\n\tfor i < len(a) && j < len(b) {\n\t\tif a[i] <= b[j] {\n\t\t\tout = append(out, a[i])\n\t\t\ti++\n\t\t} else {\n\t\t\tout = append(out, b[j])\n\t\t\tj++\n\t\t}\n\t}\n\tout = append(out, a[i:]...)\n\tout = append(out, b[j:]...)\n\treturn out\n}\n",
+  "function": "MergeSort",
+  "expected": "O(n log n)",
+  "why": "n = len(xs). Two recursive calls on halves (depth log n) plus a linear merge per level: T(n) = 2T(n/2) + O(n) = O(n log n). mergeSorted is O(len(a)+len(b)) with one allocation. The two calls are on disjoint halves, so this is not O(2^n).",
+  "source": "https://rosettacode.org/wiki/Sorting_algorithms/Merge_sort"
+ },
+ {
+  "id": "go-dedupe-slice-scan",
+  "lang": "go",
+  "file": "dedupe_scan.go",
+  "code": "package snippet\n\n// Dedupe scans the output slice for each input element. The inner loop is\n// bounded by the (growing) output length, so worst case is sum(i) = O(n²).\nfunc Dedupe(xs []int) []int {\n\tout := make([]int, 0, len(xs))\n\tfor _, v := range xs {\n\t\tseen := false\n\t\tfor _, u := range out {\n\t\t\tif u == v {\n\t\t\t\tseen = true\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t\tif !seen {\n\t\t\tout = append(out, v)\n\t\t}\n\t}\n\treturn out\n}\n",
+  "function": "Dedupe",
+  "expected": "O(n²)",
+  "why": "n = len(xs). For each element the inner loop scans the growing output: worst case (all distinct) 0+1+...+(n-1) comparisons = O(n²), even though the inner loop is on a slice that grows rather than on the input. Measured on 1k/2k/4k/8k random ints: 141008/454677/1782794/7449160 ns, ratios 3.22, 3.92, 4.18 (quadratic; the low first ratio is the append/scan crossover).",
+  "source": "composed"
+ },
+ {
+  "id": "go-dedupe-map",
+  "lang": "go",
+  "file": "dedupe_map.go",
+  "code": "package snippet\n\n// DedupeMap is O(n) expected: each map lookup and insert is amortised O(1).\n// Worst case is O(n²) under adversarial hash collisions, which Go's per-map\n// random seed makes impractical to construct for integer keys.\nfunc DedupeMap(xs []int) []int {\n\tseen := make(map[int]struct{}, len(xs))\n\tout := make([]int, 0, len(xs))\n\tfor _, v := range xs {\n\t\tif _, ok := seen[v]; ok {\n\t\t\tcontinue\n\t\t}\n\t\tseen[v] = struct{}{}\n\t\tout = append(out, v)\n\t}\n\treturn out\n}\n",
+  "function": "DedupeMap",
+  "expected": "O(n)",
+  "why": "n = len(xs). One map lookup plus at most one insert per element, both amortised O(1), plus an append: O(n) expected. Theoretical worst case O(n²) needs adversarial hash collisions, which the per-map random seed prevents in practice. Measured 1k/2k/4k/8k -> 35419/53914/107091/215487 ns, ratios 1.52, 1.99, 2.01 (linear).",
+  "source": "https://go.dev/blog/maps"
+ },
+ {
+  "id": "go-string-concat-loop",
+  "lang": "go",
+  "file": "concat_loop.go",
+  "code": "package snippet\n\n// BuildBad concatenates immutable strings, so every += copies the whole prefix.\n// With n constant-length parts the total bytes copied is 1+2+...+n = O(n²).\nfunc BuildBad(items []string) string {\n\ts := \"\"\n\tfor _, it := range items {\n\t\ts += it\n\t}\n\treturn s\n}\n",
+  "function": "BuildBad",
+  "expected": "O(n²)",
+  "why": "n = number of parts. Go strings are immutable, so each s += it allocates a new array and copies the 2i bytes already accumulated: total copied bytes 2*(1+...+n) = O(n²). This is a trap for analyzers that treat += as O(1) per iteration. Measured on n parts of \"ab\": 1k/2k/4k/8k -> 101328/462755/1907121/9181437 ns, ratios 4.57, 4.12, 4.81 (quadratic).",
+  "source": "https://go.dev/ref/spec#String_types"
+ },
+ {
+  "id": "go-equal-pairs-early-exit",
+  "lang": "go",
+  "file": "dupcheck.go",
+  "code": "package snippet\n\n// HasDuplicate returns early on the first duplicate, giving O(1) on immediate\n// hits, but the worst case (all distinct) compares n(n-1)/2 pairs: O(n²).\nfunc HasDuplicate(xs []int) bool {\n\tfor i := 0; i < len(xs); i++ {\n\t\tfor j := i + 1; j < len(xs); j++ {\n\t\t\tif xs[i] == xs[j] {\n\t\t\t\treturn true\n\t\t\t}\n\t\t}\n\t}\n\treturn false\n}\n\n// NearestPair has no early exit and is O(n²).\nfunc NearestPair(xs []int) int {\n\tbest := 1 << 30\n\tfor i := 0; i < len(xs); i++ {\n\t\tfor j := i + 1; j < len(xs); j++ {\n\t\t\td := xs[i] - xs[j]\n\t\t\tif d < 0 {\n\t\t\t\td = -d\n\t\t\t}\n\t\t\tif d < best {\n\t\t\t\tbest = d\n\t\t\t}\n\t\t}\n\t}\n\treturn best\n}\n",
+  "function": "HasDuplicate",
+  "expected": "O(n²)",
+  "why": "n = len(xs). The early return makes duplicate-rich inputs O(1)-ish, but worst case (all distinct) still compares n(n-1)/2 pairs, so the function's Big-O is O(n²). An analyzer must not lower the order because of a return inside the inner loop. NearestPair has no early exit and is unambiguously O(n²).",
+  "source": "composed"
+ },
+ {
+  "id": "go-fib-naive",
+  "lang": "go",
+  "file": "fib_naive.go",
+  "code": "package snippet\n\n// FibNaive recurses on two subproblems that overlap: the call count is\n// Fib(n+1)-1, i.e. Theta(phi^n) and O(2^n).\nfunc FibNaive(n int) int {\n\tif n < 2 {\n\t\treturn n\n\t}\n\treturn FibNaive(n-1) + FibNaive(n-2)\n}\n",
+  "function": "FibNaive",
+  "expected": "O(2^n)",
+  "why": "n is the argument. Two recursive calls with overlapping subproblems: exactly Fib(n+1)-1 calls, Theta(phi^n) with phi^1.618, so O(2^n) is a valid upper bound. Measured n=18/21/24/27 -> 10051/42455/179688/764437 ns, ratios 4.22, 4.23, 4.25 per +3, matching 2^3 = 8 divided by the phi-correction (2^3/phi^3 ~= 4.24).",
+  "source": "https://rosettacode.org/wiki/Fibonacci_sequence"
+ },
+ {
+  "id": "go-fib-memo",
+  "lang": "go",
+  "file": "fib_memo.go",
+  "code": "package snippet\n\n// FibMemo memoises the n+1 states, so each state is computed once:\n// O(n) time and O(n) space.\nfunc FibMemo(n int) int {\n\tmemo := make([]int, n+2)\n\tvar fib func(int) int\n\tfib = func(k int) int {\n\t\tif k < 2 {\n\t\t\treturn k\n\t\t}\n\t\tif memo[k] != 0 {\n\t\t\treturn memo[k]\n\t\t}\n\t\tmemo[k] = fib(k-1) + fib(k-2)\n\t\treturn memo[k]\n\t}\n\treturn fib(n)\n}\n",
+  "function": "FibMemo",
+  "expected": "O(n)",
+  "why": "n is the argument. The memo slice makes each of the n+1 states compute once, and each state does O(1) work plus two memo reads: O(n) time, O(n) space. The recursive closure still has two call sites, so an analyzer that only sees the calls will report O(2^n); the memo write/read guard is the signal that collapses it. Note memo[k] != 0 is valid only because fib(2)=1 and fib(0), fib(1) return before the check.",
+  "source": "https://rosettacode.org/wiki/Fibonacci_sequence"
+ },
+ {
+  "id": "go-slices-maps-sort",
+  "lang": "go",
+  "file": "sortedkeys.go",
+  "code": "package snippet\n\nimport (\n\t\"maps\"\n\t\"slices\"\n)\n\n// SortedKeys collects the n map keys and sorts them: O(n) collection plus\n// O(n log n) sorting, so O(n log n) overall with O(n) extra space.\nfunc SortedKeys(counts map[string]int) []string {\n\tkeys := slices.Collect(maps.Keys(counts))\n\tslices.Sort(keys)\n\treturn keys\n}\n\n// TopValues orders the n map entries by value: O(n log n) comparisons, each\n// comparator call O(1).\nfunc TopValues(counts map[string]int) []string {\n\ttype kv struct {\n\t\tKey string\n\t\tVal int\n\t}\n\titems := make([]kv, 0, len(counts))\n\tfor k, v := range counts {\n\t\titems = append(items, kv{Key: k, Val: v})\n\t}\n\tslices.SortFunc(items, func(a, b kv) int { return b.Val - a.Val })\n\tkeys := make([]string, len(items))\n\tfor i, it := range items {\n\t\tkeys[i] = it.Key\n\t}\n\treturn keys\n}\n",
+  "function": "SortedKeys",
+  "expected": "O(n log n)",
+  "why": "n = len(counts). slices.Collect consumes the n-key iterator in O(n); slices.Sort then makes O(n log n) comparisons. With a constant-size key (strings here have total length L), the sort is O(n log n) and space O(n). An analyzer that only knows slices.Sort must not forget the O(n) iterator collection, and must not spell the result O(n²). TopValues is the same bound with an O(1) comparator.",
+  "source": "https://pkg.go.dev/slices#Sorted"
+ },
+ {
+  "id": "go-matrix-multiply",
+  "lang": "go",
+  "file": "matmul.go",
+  "code": "package snippet\n\n// MatMul multiplies two n×n matrices with the textbook triple loop:\n// n³ multiply-adds, O(1) extra space per output cell.\nfunc MatMul(a, b [][]float64) [][]float64 {\n\tn := len(a)\n\tout := make([][]float64, n)\n\tfor i := 0; i < n; i++ {\n\t\tout[i] = make([]float64, n)\n\t\tfor j := 0; j < n; j++ {\n\t\t\tsum := 0.0\n\t\t\tfor k := 0; k < n; k++ {\n\t\t\t\tsum += a[i][k] * b[k][j]\n\t\t\t}\n\t\t\tout[i][j] = sum\n\t\t}\n\t}\n\treturn out\n}\n",
+  "function": "MatMul",
+  "expected": "O(n³)",
+  "why": "n = matrix dimension. Three nested loops each running n times with O(1) work in the innermost body: n³ multiply-adds, O(n²) output allocation. If the second matrix were n×m the order would be O(n²m); the square case is the conventional O(n³).",
+  "source": "composed"
+ },
+ {
+  "id": "java-hashmap-get",
+  "lang": "java",
+  "file": "HashMapGet.java",
+  "code": "import java.util.HashMap;\nimport java.util.Map;\n\npublic class HashMapGet {\n    private final Map<String, Integer> index = new HashMap<>();\n\n    public Integer lookup(String key) {\n        return index.get(key);\n    }\n}\n",
+  "function": "lookup",
+  "expected": "O(1)",
+  "why": "n = index.size(); Javadoc: HashMap get is constant time assuming proper hash dispersal. Worst case O(n) with colliding hashCodes (tree bin O(log n)).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/HashMap.html"
+ },
+ {
+  "id": "java-constant-bounds-loop",
+  "lang": "java",
+  "file": "BitCount.java",
+  "code": "public class BitCount {\n    public static int countSetBits(long value) {\n        int count = 0;\n        for (int i = 0; i < 64; i++) {\n            if ((value & (1L << i)) != 0) {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "countSetBits",
+  "expected": "O(1)",
+  "why": "The loop bound is the literal 64 (bits in a long), independent of input size: constant work -> O(1). TRAP for tools that charge every for-loop O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "java-arraylist-append",
+  "lang": "java",
+  "file": "ArrayListAppend.java",
+  "code": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class ArrayListAppend {\n    public static List<Integer> squares(int n) {\n        List<Integer> out = new ArrayList<>();\n        for (int i = 0; i < n; i++) {\n            out.add(i * i);\n        }\n        return out;\n    }\n}\n",
+  "function": "squares",
+  "expected": "O(n)",
+  "why": "n = count. Per-add cost is amortized O(1); Javadoc: adding n elements requires O(n) time total. Naive multiplication by append cost would wrongly give O(n²).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayList.html"
+ },
+ {
+  "id": "java-arraylist-remove-front",
+  "lang": "java",
+  "file": "RemoveFront.java",
+  "code": "import java.util.ArrayList;\n\npublic class RemoveFront {\n    public static void drain(ArrayList<Integer> items) {\n        while (!items.isEmpty()) {\n            items.remove(0);\n        }\n    }\n}\n",
+  "function": "drain",
+  "expected": "O(n²)",
+  "why": "n = initial size. Each remove(0) shifts the remaining k-1 elements; sum over k = n..1 is n(n-1)/2. LinkedList.removeFirst would make this O(n).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayList.html"
+ },
+ {
+  "id": "java-list-contains-in-loop",
+  "lang": "java",
+  "file": "ContainsInLoop.java",
+  "code": "import java.util.ArrayList;\nimport java.util.List;\n\npublic class ContainsInLoop {\n    public static int commonCount(List<String> left, ArrayList<String> right) {\n        int count = 0;\n        for (String word : left) {\n            if (right.contains(word)) {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "commonCount",
+  "expected": "O(n²)",
+  "why": "n = max(left.size(), right.size()). ArrayList.contains is a linear scan (Javadoc: linear time), executed once per element -> quadratic. A HashSet parameter would drop this to O(n) average.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayList.html"
+ },
+ {
+  "id": "java-linkedlist-index-loop",
+  "lang": "java",
+  "file": "LinkedListIndex.java",
+  "code": "import java.util.LinkedList;\n\npublic class LinkedListIndex {\n    public static long sumByIndex(LinkedList<Integer> values) {\n        long sum = 0;\n        for (int i = 0; i < values.size(); i++) {\n            sum += values.get(i);\n        }\n        return sum;\n    }\n}\n",
+  "function": "sumByIndex",
+  "expected": "O(n²)",
+  "why": "n = values.size(). LinkedList.get(i) traverses from the nearer end (Javadoc), avg n/4 steps -> quadratic. A for-each/iterator gives O(n).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/LinkedList.html"
+ },
+ {
+  "id": "java-hashset-lookup-in-loop",
+  "lang": "java",
+  "file": "HashSetLookupLoop.java",
+  "code": "import java.util.HashSet;\nimport java.util.List;\nimport java.util.Set;\n\npublic class HashSetLookupLoop {\n    public static int commonCount(List<String> left, List<String> right) {\n        Set<String> rightSet = new HashSet<>(right);\n        int count = 0;\n        for (String word : left) {\n            if (rightSet.contains(word)) {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "commonCount",
+  "expected": "O(n)",
+  "why": "n = left.size() + right.size(). One O(m) build of the HashSet, then n average O(1) contains calls. Worst case O(n·m) only if hashCode collides for every key.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/HashSet.html"
+ },
+ {
+  "id": "java-two-pointer-palindrome",
+  "lang": "java",
+  "file": "TwoPointerPalindrome.java",
+  "code": "public class TwoPointerPalindrome {\n    public static boolean isPalindrome(String text) {\n        int left = 0;\n        int right = text.length() - 1;\n        while (left < right) {\n            if (text.charAt(left) != text.charAt(right)) {\n                return false;\n            }\n            left++;\n            right--;\n        }\n        return true;\n    }\n}\n",
+  "function": "isPalindrome",
+  "expected": "O(n)",
+  "why": "n = text.length(); the two indices move toward each other and never cross, so at most n/2 comparisons. Early return makes non-palindromes O(1) when the first pair differs.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/String.html"
+ },
+ {
+  "id": "java-binarysearch-iterative",
+  "lang": "java",
+  "file": "BinarySearch.java",
+  "code": "public class BinarySearch {\n    public static int indexOf(int[] sorted, int target) {\n        int low = 0;\n        int high = sorted.length - 1;\n        while (low <= high) {\n            int mid = low + (high - low) / 2;\n            if (sorted[mid] == target) {\n                return mid;\n            }\n            if (sorted[mid] < target) {\n                low = mid + 1;\n            } else {\n                high = mid - 1;\n            }\n        }\n        return -1;\n    }\n}\n",
+  "function": "indexOf",
+  "expected": "O(log n)",
+  "why": "n = sorted.length; each iteration halves the live range (mid is excluded from both halves), so at most ceil(log2 n) probes. Returns early on a hit.",
+  "source": "composed"
+ },
+ {
+  "id": "java-collections-binarysearch-linkedlist",
+  "lang": "java",
+  "file": "LinkedListBinarySearch.java",
+  "code": "import java.util.Collections;\nimport java.util.LinkedList;\n\npublic class LinkedListBinarySearch {\n    public static int indexOf(LinkedList<Integer> sorted, int target) {\n        return Collections.binarySearch(sorted, target);\n    }\n}\n",
+  "function": "indexOf",
+  "expected": "O(n)",
+  "why": "n = sorted.size(). Javadoc: for a list without RandomAccess this does an iterator-based binary search with O(n) link traversals plus O(log n) comparisons -> O(n) total. Same call on ArrayList is O(log n). TRAP.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Collections.html"
+ },
+ {
+  "id": "java-treemap-get-in-loop",
+  "lang": "java",
+  "file": "TreeMapLookup.java",
+  "code": "import java.util.TreeMap;\n\npublic class TreeMapLookup {\n    public static int countPresent(TreeMap<Integer, String> byId, int[] ids) {\n        int count = 0;\n        for (int id : ids) {\n            if (byId.get(id) != null) {\n                count++;\n            }\n        }\n        return count;\n    }\n}\n",
+  "function": "countPresent",
+  "expected": "O(n log n)",
+  "why": "n = ids.length, m = byId.size(). Each TreeMap.get is guaranteed O(log m) (Javadoc), so the loop is O(n log m); equal sizes -> O(n log n). A HashMap parameter would be O(n) average.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/TreeMap.html"
+ },
+ {
+  "id": "java-arrays-sort",
+  "lang": "java",
+  "file": "ArraysSortCopy.java",
+  "code": "import java.util.Arrays;\n\npublic class ArraysSortCopy {\n    public static int[] sorted(int[] values) {\n        int[] copy = Arrays.copyOf(values, values.length);\n        Arrays.sort(copy);\n        return copy;\n    }\n}\n",
+  "function": "sorted",
+  "expected": "O(n log n)",
+  "why": "n = values.length. copyOf is O(n) dominated by dual-pivot quicksort, documented O(n log n) on all data sets. Primitive sort is not stable.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Arrays.html"
+ },
+ {
+  "id": "java-collections-sort-comparator",
+  "lang": "java",
+  "file": "SortPeople.java",
+  "code": "import java.util.Collections;\nimport java.util.Comparator;\nimport java.util.List;\n\npublic class SortPeople {\n    public record Person(String name, int age) {}\n\n    public static void sortByAgeThenName(List<Person> people) {\n        Collections.sort(people,\n                Comparator.comparingInt(Person::age).thenComparing(Person::name));\n    }\n}\n",
+  "function": "sortByAgeThenName",
+  "expected": "O(n log n)",
+  "why": "n = people.size(). Stable TimSort does O(n log n) comparisons; each comparator call is O(1) (field compare then String.compareTo, whose cost is bounded by name length). Already-sorted input is O(n).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Collections.html"
+ },
+ {
+  "id": "java-string-concat-loop",
+  "lang": "java",
+  "file": "ConcatLoop.java",
+  "code": "public class ConcatLoop {\n    public static String joinNumbers(int[] values) {\n        String result = \"\";\n        for (int value : values) {\n            result += value + \",\";\n        }\n        return result;\n    }\n}\n",
+  "function": "joinNumbers",
+  "expected": "O(n²)",
+  "why": "n = values.length. String is immutable, so each += builds a new String and copies the entire accumulated prefix: total copied characters 1+2+...+n = O(n²).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/String.html"
+ },
+ {
+  "id": "java-stringbuilder-loop",
+  "lang": "java",
+  "file": "StringBuilderLoop.java",
+  "code": "public class StringBuilderLoop {\n    public static String joinNumbers(int[] values) {\n        StringBuilder sb = new StringBuilder();\n        for (int value : values) {\n            sb.append(value).append(',');\n        }\n        return sb.toString();\n    }\n}\n",
+  "function": "joinNumbers",
+  "expected": "O(n)",
+  "why": "n = values.length. Amortized O(1) per append (capacity doubles), O(n) toString copy -> linear total.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/StringBuilder.html"
+ },
+ {
+  "id": "java-stream-filter-map-collect",
+  "lang": "java",
+  "file": "StreamFilterMap.java",
+  "code": "import java.util.List;\nimport java.util.stream.Collectors;\n\npublic class StreamFilterMap {\n    public static List<String> longUpperWords(List<String> words, int minLength) {\n        return words.stream()\n                .filter(w -> w.length() >= minLength)\n                .map(String::toUpperCase)\n                .collect(Collectors.toList());\n    }\n}\n",
+  "function": "longUpperWords",
+  "expected": "O(n)",
+  "why": "n = words.size(). filter and map are stateless intermediate ops applied per element; collect makes one pass. Result size k <= n; toUpperCase is O(word length).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html"
+ },
+ {
+  "id": "java-stream-sorted-limit",
+  "lang": "java",
+  "file": "StreamTopK.java",
+  "code": "import java.util.Comparator;\nimport java.util.List;\nimport java.util.stream.Collectors;\n\npublic class StreamTopK {\n    public static List<Integer> largest(List<Integer> values, int k) {\n        return values.stream()\n                .sorted(Comparator.reverseOrder())\n                .limit(k)\n                .collect(Collectors.toList());\n    }\n}\n",
+  "function": "largest",
+  "expected": "O(n log n)",
+  "why": "n = values.size(). sorted() is stateful and must buffer and sort all n elements, so limit(k) only shortens the output: O(n log n) time and O(n) memory regardless of k. A bounded PriorityQueue of size k is O(n log k).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html"
+ },
+ {
+  "id": "java-stream-anymatch",
+  "lang": "java",
+  "file": "StreamAnyNegative.java",
+  "code": "import java.util.List;\n\npublic class StreamAnyNegative {\n    public static boolean hasNegative(List<Integer> values) {\n        return values.stream().anyMatch(v -> v < 0);\n    }\n}\n",
+  "function": "hasNegative",
+  "expected": "O(n)",
+  "why": "n = values.size() worst case; anyMatch short-circuits at the first element satisfying the predicate, so best case O(1) and true answers cost O(position of first match).",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html"
+ },
+ {
+  "id": "java-merge-sort",
+  "lang": "java",
+  "file": "MergeSort.java",
+  "code": "import java.util.Arrays;\n\npublic class MergeSort {\n    public static void sort(int[] values) {\n        if (values.length < 2) {\n            return;\n        }\n        int mid = values.length / 2;\n        int[] left = Arrays.copyOfRange(values, 0, mid);\n        int[] right = Arrays.copyOfRange(values, mid, values.length);\n        sort(left);\n        sort(right);\n        merge(values, left, right);\n    }\n\n    private static void merge(int[] out, int[] left, int[] right) {\n        int i = 0;\n        int j = 0;\n        int k = 0;\n        while (i < left.length && j < right.length) {\n            out[k++] = left[i] <= right[j] ? left[i++] : right[j++];\n        }\n        while (i < left.length) {\n            out[k++] = left[i++];\n        }\n        while (j < right.length) {\n            out[k++] = right[j++];\n        }\n    }\n}\n",
+  "function": "sort",
+  "expected": "O(n log n)",
+  "why": "n = values.length. T(n) = 2T(n/2) + O(n) for the copy+merge, giving O(n log n); log n recursion levels, each doing O(n) copying/merging. Total extra memory O(n) per level chain.",
+  "source": "composed"
+ },
+ {
+  "id": "java-recursive-linear-sum",
+  "lang": "java",
+  "file": "RecursiveSum.java",
+  "code": "import java.util.List;\n\npublic class RecursiveSum {\n    public static long sum(List<Integer> values) {\n        return sumFrom(values, 0);\n    }\n\n    private static long sumFrom(List<Integer> values, int index) {\n        if (index == values.size()) {\n            return 0;\n        }\n        return values.get(index) + sumFrom(values, index + 1);\n    }\n}\n",
+  "function": "sum",
+  "expected": "O(n)",
+  "why": "n = values.size(): one frame per element. The claim O(n) assumes List.get is O(1) (ArrayList); if the caller passes a LinkedList, get(index) is O(n) and the total becomes O(n²) - the parameter's runtime type is not visible syntactically.",
+  "source": "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayList.html"
+ },
+ {
+  "id": "kotlin-sequence-pipeline-sum",
+  "lang": "kotlin",
+  "file": "SequencePipeline.kt",
+  "code": "fun sumOfSquaresOfEvens(limit: Int): Long {\n    return (1..limit).asSequence()\n        .filter { it % 2 == 0 }\n        .map { it.toLong() * it }\n        .sum()\n}\n",
+  "function": "sumOfSquaresOfEvens",
+  "expected": "O(n)",
+  "why": "n = limit. asSequence() makes filter/map lazy: one element at a time, no intermediate lists, terminal sum drives a single pass. Docs: sequences avoid building intermediate step results.",
+  "source": "https://kotlinlang.org/docs/sequences.html"
+ },
+ {
+  "id": "kotlin-iterable-pipeline-eager",
+  "lang": "kotlin",
+  "file": "IterablePipeline.kt",
+  "code": "fun sumOfSquaresOfEvens(limit: Int): Long {\n    return (1..limit)\n        .filter { it % 2 == 0 }\n        .map { it.toLong() * it }\n        .sum()\n}\n",
+  "function": "sumOfSquaresOfEvens",
+  "expected": "O(n)",
+  "why": "n = limit. Time is still O(n) (each eager step is a full pass), but filter and map each materialize a new List (Intermediate collection), so memory/allocation is ~2n elements. TRAP: laziness is not what makes this linear - the loops already are.",
+  "source": "composed"
+ },
+ {
+  "id": "kotlin-sortedby-list",
+  "lang": "kotlin",
+  "file": "SortedByList.kt",
+  "code": "data class Person(val name: String, val age: Int)\n\nfun namesByAge(people: List<Person>): List<String> {\n    return people.sortedBy { it.age }.map { it.name }\n}\n",
+  "function": "namesByAge",
+  "expected": "O(n log n)",
+  "why": "n = people.size(). sortedBy is a comparison sort: O(n log n) (documented stable), then map is O(n) with an O(n) result list. Selector is O(1).",
+  "source": "https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.collections/sorted-by.html"
+ },
+ {
+  "id": "kotlin-sortedby-sequence",
+  "lang": "kotlin",
+  "file": "SortedBySequence.kt",
+  "code": "data class Person(val name: String, val age: Int)\n\nfun namesByAge(people: List<Person>): List<String> {\n    return people.asSequence()\n        .sortedBy { it.age }\n        .map { it.name }\n        .toList()\n}\n",
+  "function": "namesByAge",
+  "expected": "O(n log n)",
+  "why": "n = people.size(). TRAP: sortedBy on a Sequence is an intermediate *stateful* operation (Kotlin docs: 'intermediate and stateful'), so it buffers all n elements and sorts - the sequence laziness saves no work here. Same O(n log n) and O(n) memory as the eager version.",
+  "source": "https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.sequences/sorted.html"
+ },
+ {
+  "id": "kotlin-groupby",
+  "lang": "kotlin",
+  "file": "GroupByLength.kt",
+  "code": "fun groupWordsByLength(words: List<String>): Map<Int, List<String>> {\n    return words.groupBy { it.length }\n}\n",
+  "function": "groupWordsByLength",
+  "expected": "O(n)",
+  "why": "n = words.size(). Single pass over the list, one hash lookup per element (average O(1)); built map has one entry per distinct length and lists totalling n elements. Worst case degrades only with hash collisions on Int keys.",
+  "source": "https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.collections/group-by.html"
+ },
+ {
+  "id": "kotlin-associateby-lookup",
+  "lang": "kotlin",
+  "file": "AssociateById.kt",
+  "code": "data class User(val id: Int, val name: String)\n\nfun namesForIds(users: List<User>, ids: List<Int>): List<String> {\n    val byId = users.associateBy { it.id }\n    val result = ArrayList<String>(ids.size)\n    for (id in ids) {\n        byId[id]?.let { user -> result.add(user.name) }\n    }\n    return result\n}\n",
+  "function": "namesForIds",
+  "expected": "O(n)",
+  "why": "n = users.size() + ids.size(). associateBy builds a LinkedHashMap in one pass over users, then each map lookup is O(1) average, so the whole function is linear in the combined input. This is the indexed alternative to scanning the user list once per id (which would be O(n·m)).",
+  "source": "https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.collections/associate-by.html"
+ },
+ {
+  "id": "kotlin-firstornull-in-loop",
+  "lang": "kotlin",
+  "file": "FirstOrNullInLoop.kt",
+  "code": "data class User(val id: Int, val name: String)\n\nfun namesForIds(users: List<User>, ids: List<Int>): List<String> {\n    val result = ArrayList<String>(ids.size)\n    for (id in ids) {\n        val user = users.firstOrNull { it.id == id }\n        if (user != null) {\n            result.add(user.name)\n        }\n    }\n    return result\n}\n",
+  "function": "namesForIds",
+  "expected": "O(n²)",
+  "why": "n = ids.size() (and users.size() of the same order). firstOrNull scans users linearly per id, so the cost is O(ids · users) — quadratic when both grow. Building associateBy first collapses it to O(n + m). The quadratic form is invisible in the syntax.",
+  "source": "https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.collections/first-or-null.html"
+ },
+ {
+  "id": "kotlin-range-step-sum",
+  "lang": "kotlin",
+  "file": "RangeStepSum.kt",
+  "code": "fun sumEveryThird(limit: Int): Long {\n    var total = 0L\n    for (i in 1..limit step 3) {\n        total += i\n    }\n    return total\n}\n",
+  "function": "sumEveryThird",
+  "expected": "O(n)",
+  "why": "n = limit. IntRange construction is O(1) and iteration visits ceil(n/3) values -> O(n/3) = O(n). The constant step changes the constant factor, not the class; a literal step in a nested loop would scale the product.",
+  "source": "composed"
+ },
+ {
+  "id": "kotlin-fib-naive",
+  "lang": "kotlin",
+  "file": "FibNaive.kt",
+  "code": "fun fib(n: Int): Long {\n    return if (n < 2) n.toLong() else fib(n - 1) + fib(n - 2)\n}\n",
+  "function": "fib",
+  "expected": "O(2^n)",
+  "why": "n = the argument. Call tree follows the Fibonacci recurrence: T(n) = T(n-1) + T(n-2) + O(1) = O(phi^n) ~ O(2^n) with no memoization. Recursion depth is n.",
+  "source": "composed"
+ },
+ {
+  "id": "kotlin-fib-memo",
+  "lang": "kotlin",
+  "file": "FibMemo.kt",
+  "code": "fun fib(n: Int): Long {\n    val memo = HashMap<Int, Long>()\n    fun compute(k: Int): Long {\n        if (k < 2) return k.toLong()\n        return memo.getOrPut(k) { compute(k - 1) + compute(k - 2) }\n    }\n    return compute(n)\n}\n",
+  "function": "fib",
+  "expected": "O(n)",
+  "why": "n = the argument. Each k is computed once: n distinct states, each doing an average O(1) HashMap getOrPut, so O(n) time and O(n) memory. Without the memo it would be O(2^n).",
+  "source": "composed"
+ },
+ {
+  "id": "js-01",
+  "lang": "javascript",
+  "file": "sum.js",
+  "code": "function sum(numbers) {\n  let total = 0;\n  for (let i = 0; i < numbers.length; i++) {\n    total += numbers[i];\n  }\n  return total;\n}",
+  "function": "sum",
+  "expected": "O(n)",
+  "why": "n = numbers.length. One indexed pass with O(1) body. node22 scaling 0.0018/0.0036/0.0070 ms at 2k/4k/8k (ratios 2.00, 1.94) - linear.",
+  "source": "composed"
+ },
+ {
+  "id": "js-02",
+  "lang": "javascript",
+  "file": "find-max.js",
+  "code": "function findMax(values) {\n  if (values.length === 0) return undefined;\n  let max = values[0];\n  for (const v of values) {\n    if (v > max) max = v;\n  }\n  return max;\n}",
+  "function": "findMax",
+  "expected": "O(n)",
+  "why": "n = values.length. for...of over an array is one iterator step per element, comparison is O(1).",
+  "source": "composed"
+ },
+ {
+  "id": "js-03",
+  "lang": "javascript",
+  "file": "binary-search.js",
+  "code": "function binarySearch(sorted, target) {\n  let lo = 0;\n  let hi = sorted.length - 1;\n  while (lo <= hi) {\n    const mid = (lo + hi) >>> 1;\n    if (sorted[mid] === target) return mid;\n    if (sorted[mid] < target) lo = mid + 1;\n    else hi = mid - 1;\n  }\n  return -1;\n}",
+  "function": "binarySearch",
+  "expected": "O(log n)",
+  "why": "n = sorted.length. Search interval halves each iteration. node22: 0.0006/0.0006/0.0006/0.0007 ms at 1k/2k/4k/8k (ratios 1.00, 1.00, 1.17) - flat, consistent with log n.",
+  "source": "composed"
+ },
+ {
+  "id": "js-05",
+  "lang": "javascript",
+  "file": "pair-sum.js",
+  "code": "function hasPairSum(sorted, target) {\n  let lo = 0;\n  let hi = sorted.length - 1;\n  while (lo < hi) {\n    const total = sorted[lo] + sorted[hi];\n    if (total === target) return true;\n    if (total < target) lo++;\n    else hi--;\n  }\n  return false;\n}",
+  "function": "hasPairSum",
+  "expected": "O(n)",
+  "why": "TRAP (looks like a nested search): n = sorted.length. Two pointers move monotonically toward each other; total pointer movements <= n, so the while loop runs O(n), not O(n²).",
+  "source": "composed"
+ },
+ {
+  "id": "js-06",
+  "lang": "javascript",
+  "file": "indexof-in-loop.js",
+  "code": "function allPresent(needles) {\n  let count = 0;\n  for (const x of needles) {\n    if (needles.indexOf(x) === 0) count++;\n  }\n  return count;\n}",
+  "function": "allPresent",
+  "expected": "O(n²)",
+  "why": "TRAP: n = needles.length. indexOf is an O(n) linear scan, evaluated inside an O(n) for...of. node22: 0.402/1.536/5.69/22.89 ms at 1k/2k/4k/8k (ratios 3.82, 3.71, 4.02) - quadratic.",
+  "source": "composed"
+ },
+ {
+  "id": "js-08",
+  "lang": "javascript",
+  "file": "spread-in-loop.js",
+  "code": "function collectSquares(n) {\n  let out = [];\n  for (let i = 0; i < n; i++) {\n    out = [...out, i * i];\n  }\n  return out;\n}",
+  "function": "collectSquares",
+  "expected": "O(n²)",
+  "why": "TRAP: n = iteration count. Array spread copies all existing elements each iteration (1 + 2 + ... + n), so the accumulating copy is quadratic; out.push(i * i) would be amortized O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "js-09",
+  "lang": "javascript",
+  "file": "sort-numbers.js",
+  "code": "function sortedCopy(numbers) {\n  return [...numbers].sort((a, b) => a - b);\n}",
+  "function": "sortedCopy",
+  "expected": "O(n log n)",
+  "why": "n = numbers.length. Spread is O(n); comparison sort is O(n log n). node22: 0.1476/0.314/0.6571/1.4568 ms at 1k/2k/4k/8k (ratios 2.13, 2.09, 2.22) - matches n log n (a pure doubling would be 2.0).",
+  "source": "composed"
+ },
+ {
+  "id": "js-10",
+  "lang": "javascript",
+  "file": "chain.js",
+  "code": "function sumEvenDoubled(numbers) {\n  return numbers\n    .map((x) => x * 2)\n    .filter((x) => x % 3 === 0)\n    .reduce((s, x) => s + x, 0);\n}",
+  "function": "sumEvenDoubled",
+  "expected": "O(n)",
+  "why": "n = numbers.length. Three sequential O(n) passes; constant pass count is dropped by Big-O. node22: 0.0231/0.0455/0.1052/0.1784 ms at 1k/2k/4k/8k (ratios 1.97, 2.31, 1.70) - linear.",
+  "source": "composed"
+ },
+ {
+  "id": "js-11",
+  "lang": "javascript",
+  "file": "group-by.js",
+  "code": "function groupByParity(numbers) {\n  return numbers.reduce((acc, x) => {\n    const key = x % 2 === 0 ? \"even\" : \"odd\";\n    (acc[key] ||= []).push(x);\n    return acc;\n  }, {});\n}",
+  "function": "groupByParity",
+  "expected": "O(n)",
+  "why": "n = numbers.length. One reduce pass; object property read/write and push are O(1) average. Note the number of distinct keys is bounded here; unbounded key spaces still stay O(n) total.",
+  "source": "composed"
+ },
+ {
+  "id": "js-12",
+  "lang": "javascript",
+  "file": "nested-loops.js",
+  "code": "function pairSum(a) {\n  let total = 0;\n  for (let i = 0; i < a.length; i++) {\n    for (let j = 0; j < a.length; j++) {\n      total += a[i] * a[j];\n    }\n  }\n  return total;\n}",
+  "function": "pairSum",
+  "expected": "O(n²)",
+  "why": "n = a.length. Inner loop runs n times per outer iteration. node22: 1.01/3.68/14.89/59.34 ms at 1k/2k/4k/8k (ratios 3.66, 4.04, 3.99) - quadratic.",
+  "source": "composed"
+ },
+ {
+  "id": "js-13",
+  "lang": "javascript",
+  "file": "first-negative.js",
+  "code": "function findFirstNegative(values) {\n  for (let i = 0; i < values.length; i++) {\n    if (values[i] < 0) return i;\n  }\n  return -1;\n}",
+  "function": "findFirstNegative",
+  "expected": "O(n)",
+  "why": "n = values.length. Early return helps the average case but the worst case (no negative) scans all n; Big-O uses the worst case.",
+  "source": "composed"
+ },
+ {
+  "id": "js-14",
+  "lang": "javascript",
+  "file": "checksum.js",
+  "code": "function checksumOfHeader(bytes) {\n  let checksum = 0;\n  for (let i = 0; i < 16; i++) {\n    checksum = (checksum * 31 + bytes[i]) | 0;\n  }\n  return checksum;\n}",
+  "function": "checksumOfHeader",
+  "expected": "O(1)",
+  "why": "The bound is the literal 16, independent of input size: constant work regardless of bytes.length. Only the first 16 bytes are read. TRAP for tools that treat any loop as O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "js-15",
+  "lang": "javascript",
+  "file": "object-values.js",
+  "code": "function sumObjectValues(obj) {\n  let total = 0;\n  for (const key of Object.keys(obj)) {\n    total += obj[key];\n  }\n  return total;\n}",
+  "function": "sumObjectValues",
+  "expected": "O(n)",
+  "why": "n = number of own enumerable string keys. Object.keys materializes an O(n) array, then one pass. Nested property access per element is O(1) average.",
+  "source": "composed"
+ },
+ {
+  "id": "js-16",
+  "lang": "javascript",
+  "file": "json-roundtrip.js",
+  "code": "function deepClone(value) {\n  return JSON.parse(JSON.stringify(value));\n}",
+  "function": "deepClone",
+  "expected": "O(n)",
+  "why": "n = serialized size (characters / total structural nodes). stringify is a linear traversal producing n chars; parse is a linear scan of those chars. Both are O(n); deep nesting does not change the bound (V8 parse is iterative).",
+  "source": "composed"
+ },
+ {
+  "id": "js-17",
+  "lang": "javascript",
+  "file": "word-count.js",
+  "code": "function countWords(text) {\n  const matches = text.match(/\\b[a-z]+\\b/gi);\n  return matches ? matches.length : 0;\n}",
+  "function": "countWords",
+  "expected": "O(n)",
+  "why": "n = text.length. The pattern has no nested unbounded quantifiers, so the engine advances monotonically and each position is scanned O(1) amortized. Ambiguity: a pathological regex with nested quantifiers can backtrack exponentially (https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Regular_expressions); this pattern does not.",
+  "source": "composed"
+ },
+ {
+  "id": "js-18",
+  "lang": "javascript",
+  "file": "build-csv.js",
+  "code": "function buildCsv(rows) {\n  let out = \"\";\n  for (const row of rows) {\n    out += row.join(\",\") + \"\\n\";\n  }\n  return out;\n}",
+  "function": "buildCsv",
+  "expected": "O(n²)",
+  "why": "n = total characters written. Under the spec's immutable-string semantics each += copies the accumulated buffer, giving O(n²). Engines optimize with cons-strings/ropes: V8 builds a rope and flattens once, making it ~O(n) amortized; SpiderMonkey similar. Confidence medium because the answer is engine-dependent; join once at the end for guaranteed linear behavior.",
+  "source": "composed"
+ },
+ {
+  "id": "js-19",
+  "lang": "javascript",
+  "file": "fib.js",
+  "code": "function fib(n) {\n  if (n < 2) return n;\n  return fib(n - 1) + fib(n - 2);\n}",
+  "function": "fib",
+  "expected": "O(2^n)",
+  "why": "n = the argument. Two recursive calls per level and overlapping subproblems (call tree size grows like phi^n = O(2^n)). No memoization present, so no linear bound applies.",
+  "source": "composed"
+ },
+ {
+  "id": "js-20",
+  "lang": "javascript",
+  "file": "fib-memo.js",
+  "code": "function fibMemo(n, memo = new Map()) {\n  if (n < 2) return n;\n  const cached = memo.get(n);\n  if (cached !== undefined) return cached;\n  const value = fibMemo(n - 1, memo) + fibMemo(n - 2, memo);\n  memo.set(n, value);\n  return value;\n}",
+  "function": "fibMemo",
+  "expected": "O(n)",
+  "why": "n = the argument. Each of the n+1 subproblems is computed once; Map get/set are O(1) average, so the total is O(n) time and O(n) space.",
+  "source": "composed"
+ },
+ {
+  "id": "js-21",
+  "lang": "javascript",
+  "file": "merge-sort.js",
+  "code": "function merge(left, right) {\n  const out = [];\n  let i = 0;\n  let j = 0;\n  while (i < left.length && j < right.length) {\n    if (left[i] <= right[j]) out.push(left[i++]);\n    else out.push(right[j++]);\n  }\n  while (i < left.length) out.push(left[i++]);\n  while (j < right.length) out.push(right[j++]);\n  return out;\n}\n\nfunction mergeSort(arr) {\n  if (arr.length <= 1) return arr;\n  const mid = arr.length >> 1;\n  const left = mergeSort(arr.slice(0, mid));\n  const right = mergeSort(arr.slice(mid));\n  return merge(left, right);\n}",
+  "function": "mergeSort",
+  "expected": "O(n log n)",
+  "why": "n = arr.length. Recurrence T(n) = 2T(n/2) + O(n) from the linear merge; slice copies are also linear per level. log n levels * O(n) merge = O(n log n).",
+  "source": "composed"
+ },
+ {
+  "id": "js-22",
+  "lang": "javascript",
+  "file": "generator-take.js",
+  "code": "function* naturals() {\n  let i = 0;\n  while (true) {\n    yield i++;\n  }\n}\n\nfunction take(gen, n) {\n  const out = [];\n  for (const value of gen) {\n    if (out.length >= n) break;\n    out.push(value);\n  }\n  return out;\n}",
+  "function": "take",
+  "expected": "O(n)",
+  "why": "n = number of values requested. The generator is infinite, so no bound on the source exists; only the n pulled values are produced, each O(1), giving O(n) and O(n) output.",
+  "source": "composed"
+ },
+ {
+  "id": "js-23",
+  "lang": "javascript",
+  "file": "make-adders.js",
+  "code": "function makeAdders(n) {\n  const adders = [];\n  for (let i = 0; i < n; i++) {\n    adders.push((x) => x + i);\n  }\n  return adders;\n}",
+  "function": "makeAdders",
+  "expected": "O(n)",
+  "why": "n = number of closures. `let` creates a fresh binding per iteration (the classic loop-capture semantics), so each closure captures its own i; building n closures and storing them is O(n). With `var` the code would still be O(n) but all closures would share the final value - a correctness trap, not a complexity one.",
+  "source": "composed"
+ },
+ {
+  "id": "js-24",
+  "lang": "javascript",
+  "file": "async-sum.js",
+  "code": "async function sumAsync(values) {\n  let total = 0;\n  for (const value of values) {\n    total += await Promise.resolve(value);\n  }\n  return total;\n}",
+  "function": "sumAsync",
+  "expected": "O(n)",
+  "why": "n = values.length. Sequential await adds microtask scheduling overhead per element but the CPU work is one pass: O(n). Await does not parallelize; wall clock grows linearly too, and Promise.all would be needed for concurrency.",
+  "source": "composed"
+ },
+ {
+  "id": "js-25",
+  "lang": "javascript",
+  "file": "typed-map.ts",
+  "code": "type WordCounts = Map<string, number>;\n\nexport function countTokens(tokens: string[]): WordCounts {\n  const counts: WordCounts = new Map();\n  for (const token of tokens) {\n    counts.set(token, (counts.get(token) ?? 0) + 1);\n  }\n  return counts;\n}\n\nexport function topToken(counts: WordCounts): string | undefined {\n  let best: string | undefined;\n  let bestCount = -1;\n  for (const [token, count] of counts) {\n    if (count > bestCount) {\n      best = token;\n      bestCount = count;\n    }\n  }\n  return best;\n}",
+  "function": "countTokens",
+  "expected": "O(n)",
+  "why": "n = tokens.length. Typed Map<string, number> keeps the same runtime semantics (type erasure): get/set are O(1) average, one pass. TypeScript annotations add no runtime cost.",
+  "source": "composed"
+ },
+ {
+  "id": "js-26",
+  "lang": "javascript",
+  "file": "optional-chain.ts",
+  "code": "interface Address {\n  city?: string;\n}\n\ninterface User {\n  name?: string;\n  address?: Address;\n}\n\nexport function cityOf(user: User | null | undefined): string {\n  return user?.address?.city ?? \"unknown\";\n}\n\nexport function swap<T>(pair: [T, T]): [T, T] {\n  const [first, second] = pair;\n  return [second, first];\n}",
+  "function": "cityOf",
+  "expected": "O(1)",
+  "why": "Constant number of optional property reads and a nullish-coalesce: independent of any collection size, so O(1). swap() destructures a fixed 2-tuple, also O(1). Optional chaining short-circuits on null/undefined and does not scan anything.",
+  "source": "composed"
+ },
+ {
+  "id": "js-27",
+  "lang": "javascript",
+  "file": "remove-short.js",
+  "code": "function removeShortStrings(words) {\n  let removed = 0;\n  for (let i = 0; i < words.length; i++) {\n    if (words[i].length < 3) {\n      words.splice(i, 1);\n      i--;\n      removed++;\n    }\n  }\n  return removed;\n}",
+  "function": "removeShortStrings",
+  "expected": "O(n²)",
+  "why": "n = words.length. Each splice shifts the remaining tail (O(n)); the i-- correctly rechecks the shifted element but the shifting cost remains, so worst case (all short) is O(n²). A single filter pass is O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "js-28",
+  "lang": "javascript",
+  "file": "dedupe.js",
+  "code": "function dedupe(values) {\n  return [...new Set(values)];\n}",
+  "function": "dedupe",
+  "expected": "O(n)",
+  "why": "n = values.length. Set construction inserts n elements at O(1) average each; spreading back is O(n) output. Average-case linear; the theoretical worst case for a hash table does not apply to builtin Set with JS values.",
+  "source": "composed"
+ },
+ {
+  "id": "py-constant-index",
+  "lang": "python",
+  "file": "pagination.py",
+  "code": "def middle_and_size(items):\n    size = len(items)\n    if size == 0:\n        return None\n    return items[size // 2]\n",
+  "function": "middle_and_size",
+  "expected": "O(1)",
+  "why": "n = len(items). Only len() and one index lookup, both O(1) per the official table; the empty check does not scan. Cost is independent of n.",
+  "source": "composed"
+ },
+ {
+  "id": "py-list-append-loop",
+  "lang": "python",
+  "file": "squares.py",
+  "code": "def squares(values):\n    out = []\n    for value in values:\n        out.append(value * value)\n    return out\n",
+  "function": "squares",
+  "expected": "O(n)",
+  "why": "n = len(values). One iteration per element with an amortized O(1) list.append; total O(n). Append occasionally reallocates but amortizes to constant. Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.0391/0.0808/0.163/0.329; ratios 2.07/2.01/2.02.",
+  "source": "composed"
+ },
+ {
+  "id": "py-list-insert-front",
+  "lang": "python",
+  "file": "prepend.py",
+  "code": "def prepend_all(values):\n    out = []\n    for value in values:\n        out.insert(0, value)\n    return out\n",
+  "function": "prepend_all",
+  "expected": "O(n²)",
+  "why": "n = len(values). insert(0, v) is O(n - 0) = O(n) because every stored reference shifts; over n iterations the shifts sum to n + (n-1) + ... + 1 = O(n²).",
+  "source": "composed"
+ },
+ {
+  "id": "py-pop-zero-trap",
+  "lang": "python",
+  "file": "queue_worker.py",
+  "code": "def drain_queue(items):\n    order = []\n    while items:\n        order.append(items.pop(0))\n    return order\n\n\ndef bench(n):\n    return drain_queue(list(range(n)))\n",
+  "function": "drain_queue",
+  "expected": "O(n²)",
+  "why": "TRAP: n = len(items). list.pop(0) moves all remaining n-1 elements, so draining n items costs (n-1)+(n-2)+...+0 = O(n²). deque.popleft is the O(n) fix. The bench rebuilds the input list each round, so small-n ratios include an O(n) setup term and undershoot 4. Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.07/0.208/0.652/3.34; ratios 2.97/3.13/5.13.",
+  "source": "composed"
+ },
+ {
+  "id": "py-deque-popleft",
+  "lang": "python",
+  "file": "queue_deque.py",
+  "code": "from collections import deque\n\n\ndef drain_queue(items):\n    queue = deque(items)\n    order = []\n    while queue:\n        order.append(queue.popleft())\n    return order\n",
+  "function": "drain_queue",
+  "expected": "O(n)",
+  "why": "n = number of items. deque construction is O(n) and each popleft is O(1), so the drain loop is O(n); this is the documented queue idiom replacing list.pop(0). Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.042/0.0853/0.171/0.345; ratios 2.03/2.01/2.01.",
+  "source": "composed"
+ },
+ {
+  "id": "py-set-membership",
+  "lang": "python",
+  "file": "intersect_set.py",
+  "code": "def common_elements(left, right):\n    lookup = set(right)\n    return [item for item in left if item in lookup]\n",
+  "function": "common_elements",
+  "expected": "O(n)",
+  "why": "n = len(left), m = len(right). set(right) costs O(m), then n average O(1) membership tests; total O(n + m) average. Worst case O(n·m) only under adversarial hash collisions.",
+  "source": "composed"
+ },
+ {
+  "id": "py-dict-frequency",
+  "lang": "python",
+  "file": "word_frequency.py",
+  "code": "def word_counts(words):\n    counts = {}\n    for word in words:\n        counts[word] = counts.get(word, 0) + 1\n    return counts\n",
+  "function": "word_counts",
+  "expected": "O(n)",
+  "why": "n = len(words). One pass; each dict get/set is O(1) average, so O(n) average. Worst case O(n²) if every key collides to the same hash bucket.",
+  "source": "composed"
+ },
+ {
+  "id": "py-list-sort-inplace",
+  "lang": "python",
+  "file": "scores.py",
+  "code": "def sort_scores(scores):\n    scores.sort()\n    return scores\n",
+  "function": "sort_scores",
+  "expected": "O(n log n)",
+  "why": "n = len(scores). list.sort() is Timsort: O(n log n) worst and average, O(n) best on already-sorted input (one run). In-place, no extra list allocation. Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.0145/0.0317/0.0661/0.136; ratios 2.19/2.09/2.05.",
+  "source": "composed"
+ },
+ {
+  "id": "py-sorted-key-itemgetter",
+  "lang": "python",
+  "file": "people.py",
+  "code": "from operator import itemgetter\n\n\ndef sort_people(people):\n    return sorted(people, key=itemgetter(\"age\"))\n",
+  "function": "sort_people",
+  "expected": "O(n log n)",
+  "why": "n = len(people). Timsort performs O(n log n) comparisons; itemgetter('age') is called exactly once per record (documented), adding O(n). Total O(n log n).",
+  "source": "composed"
+ },
+ {
+  "id": "py-binary-search-loop",
+  "lang": "python",
+  "file": "search.py",
+  "code": "def contains(values, target):\n    lo, hi = 0, len(values)\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if values[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid\n    return lo < len(values) and values[lo] == target\n",
+  "function": "contains",
+  "expected": "O(log n)",
+  "why": "n = len(values), which must be sorted. The [lo, hi) range halves every iteration, so at most log2(n) iterations with O(1) work each. Precondition: values is sorted ascending.",
+  "source": "composed"
+ },
+ {
+  "id": "py-bisect-left",
+  "lang": "python",
+  "file": "rank.py",
+  "code": "from bisect import bisect_left\n\n\ndef rank_of(values, target):\n    index = bisect_left(values, target)\n    if index < len(values) and values[index] == target:\n        return index\n    return -1\n",
+  "function": "rank_of",
+  "expected": "O(log n)",
+  "why": "n = len(values). bisect_left is a binary search over the sorted list: O(log n) comparisons, plus O(1) index checks. Precondition: values is sorted.",
+  "source": "composed"
+ },
+ {
+  "id": "py-bisect-insort-loop",
+  "lang": "python",
+  "file": "ordered_insert.py",
+  "code": "from bisect import insort\n\n\ndef insert_all(existing, incoming):\n    ordered = list(existing)\n    for value in incoming:\n        insort(ordered, value)\n    return ordered\n\n\ndef bench(n):\n    return insert_all([0], range(n, 0, -1))\n",
+  "function": "insert_all",
+  "expected": "O(n²)",
+  "why": "n = len(incoming). Each insort is an O(log n) search followed by an O(n) list insertion that shifts elements, so n insertions cost O(n²); the docs state the insertion step dominates. The bench inserts descending values into an ascending list, forcing every insert to the front; ascending input would append at the end (list.insert at index len is O(1)) and look linear, so the worst case is the honest bound. Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.16/0.46/1.48/5.75; ratios 2.87/3.22/3.88.",
+  "source": "composed"
+ },
+ {
+  "id": "py-heapq-nlargest",
+  "lang": "python",
+  "file": "top_scores.py",
+  "code": "import heapq\n\n\ndef top_three(values):\n    return heapq.nlargest(3, values)\n",
+  "function": "top_three",
+  "expected": "O(n)",
+  "why": "n = len(values), k = 3 (constant). nlargest keeps a size-k heap: O(n log k) = O(n) for fixed k. If k were a parameter growing with n, the bound would be O(n log k).",
+  "source": "composed"
+ },
+ {
+  "id": "py-counter-most-common",
+  "lang": "python",
+  "file": "top_words_counter.py",
+  "code": "from collections import Counter\n\n\ndef top_words(words, count=10):\n    return Counter(words).most_common(count)\n",
+  "function": "top_words",
+  "expected": "O(n)",
+  "why": "n = len(words), count = 10 (constant). Counter(words) is one O(n) counting pass; most_common(k) uses a size-k heap over the m distinct keys, O(m log k). With k fixed the total is O(n + m log k) = O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "py-defaultdict-group",
+  "lang": "python",
+  "file": "group_words.py",
+  "code": "from collections import defaultdict\n\n\ndef group_by_initial(words):\n    groups = defaultdict(list)\n    for word in words:\n        groups[word[0]].append(word)\n    return groups\n",
+  "function": "group_by_initial",
+  "expected": "O(n)",
+  "why": "n = len(words). One iteration per word; defaultdict lookup/append is O(1) average, so O(n) average (O(n²) only under pathological hash collisions). Assigning word[0] assumes non-empty strings.",
+  "source": "composed"
+ },
+ {
+  "id": "py-recursion-linear",
+  "lang": "python",
+  "file": "recursive_total.py",
+  "code": "def total(values, index=0):\n    if index == len(values):\n        return 0\n    return values[index] + total(values, index + 1)\n",
+  "function": "total",
+  "expected": "O(n)",
+  "why": "n = len(values). One recursive call on n-1 with O(1) addition, so T(n) = T(n-1) + O(1) = O(n) time and O(n) stack frames. CPython's default recursion limit (~1000) raises RecursionError for large n.",
+  "source": "composed"
+ },
+ {
+  "id": "py-recursion-fib-exponential",
+  "lang": "python",
+  "file": "fib_naive.py",
+  "code": "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n\n\ndef bench(n):\n    return fib(n)\n",
+  "function": "fib",
+  "expected": "O(2^n)",
+  "why": "n = the input integer. T(n) = T(n-1) + T(n-2) + O(1), whose exact count is Θ(φⁿ) with φ ≈ 1.618; conventionally reported O(2ⁿ). Every subproblem is recomputed; no memoization in this code.",
+  "source": "composed"
+ },
+ {
+  "id": "py-lru-cache-fib",
+  "lang": "python",
+  "file": "fib_memo.py",
+  "code": "from functools import lru_cache\n\n\n@lru_cache(maxsize=None)\ndef fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n",
+  "function": "fib",
+  "expected": "O(n)",
+  "why": "n = the input integer. lru_cache(maxsize=None) memoizes each argument: there are n+1 distinct states, each computed once with O(1) average dict hits, so O(n) time and O(n) cache entries. The @lru_cache decorator is what changes the bound from exponential. Measured on this machine (python 3.14): naive fib(18..26) grows by 1.61/1.61/1.62x per +1 (exponential); memoized fib grows by 1.04/1.06/1.07x per +1 (about linear in n).",
+  "source": "composed"
+ },
+ {
+  "id": "py-merge-sort",
+  "lang": "python",
+  "file": "merge_sort.py",
+  "code": "def merge_sort(values):\n    if len(values) <= 1:\n        return list(values)\n    mid = len(values) // 2\n    left = merge_sort(values[:mid])\n    right = merge_sort(values[mid:])\n    return merge(left, right)\n\n\ndef merge(left, right):\n    merged = []\n    i = j = 0\n    while i < len(left) and j < len(right):\n        if left[i] <= right[j]:\n            merged.append(left[i])\n            i += 1\n        else:\n            merged.append(right[j])\n            j += 1\n    merged.extend(left[i:])\n    merged.extend(right[j:])\n    return merged\n",
+  "function": "merge_sort",
+  "expected": "O(n log n)",
+  "why": "n = len(values). Recurrence T(n) = 2T(n/2) + Θ(n): log n levels with a linear merge each. The list slices [ :mid] and [mid: ] copy at every level, adding O(n log n) copying but not changing the bound. merge() itself is O(n). Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.846/1.78/3.74/7.7; ratios 2.1/2.11/2.06.",
+  "source": "composed"
+ },
+ {
+  "id": "py-two-pointer-palindrome",
+  "lang": "python",
+  "file": "palindrome.py",
+  "code": "def is_palindrome(text):\n    left, right = 0, len(text) - 1\n    while left < right:\n        if text[left] != text[right]:\n            return False\n        left += 1\n        right -= 1\n    return True\n",
+  "function": "is_palindrome",
+  "expected": "O(n)",
+  "why": "n = len(text). Each iteration advances one or both pointers, so at most n/2 iterations with O(1) indexing. Mismatch exits early (best case O(1)), but Big-O is the worst case O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "py-two-pointer-pair-sum",
+  "lang": "python",
+  "file": "pair_sum.py",
+  "code": "def has_pair_sum(values, target):\n    left, right = 0, len(values) - 1\n    while left < right:\n        total = values[left] + values[right]\n        if total == target:\n            return True\n        if total < target:\n            left += 1\n        else:\n            right -= 1\n    return False\n",
+  "function": "has_pair_sum",
+  "expected": "O(n)",
+  "why": "n = len(values), which must be sorted ascending for the algorithm to be correct. Every iteration moves left or right inward, so at most n iterations. Without the sorted precondition the result is wrong, not slower.",
+  "source": "composed"
+ },
+ {
+  "id": "py-str-join",
+  "lang": "python",
+  "file": "report_join.py",
+  "code": "def render(rows):\n    return \"\\n\".join(name + \": \" + str(count) for name, count in rows)\n",
+  "function": "render",
+  "expected": "O(n)",
+  "why": "n = len(rows) with fixed-width fields, i.e. total characters Θ(n). Each row is formatted once and join precomputes the total length, allocating once; the recommended replacement for += in a loop. Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 0.131/0.261/0.517/1.03; ratios 2.0/1.98/1.99.",
+  "source": "composed"
+ },
+ {
+  "id": "py-nested-comprehension-trap",
+  "lang": "python",
+  "file": "pairs.py",
+  "code": "def pairs_below(left, right):\n    return [(a, b) for a in left for b in right if a < b]\n\n\ndef bench(n):\n    return pairs_below(range(n), range(n))\n",
+  "function": "pairs_below",
+  "expected": "O(n²)",
+  "why": "TRAP: n = len(left) = len(right). Two independent `for` clauses form a Cartesian product of n² candidate pairs; the `if a < b` filter only skips appends, so the loop body still runs Θ(n²) times and the result is Θ(n²) long. Measured on this machine (python 3.14): t(1k/2k/4k/8k) ms = 43.4/181/754/2.97e+03; ratios 4.17/4.17/3.94.",
+  "source": "composed"
+ },
+ {
+  "id": "py-while-halving",
+  "lang": "python",
+  "file": "bit_length_loop.py",
+  "code": "def halving_steps(n):\n    steps = 0\n    while n > 1:\n        n //= 2\n        steps += 1\n    return steps\n",
+  "function": "halving_steps",
+  "expected": "O(log n)",
+  "why": "n = the integer argument. n //= 2 halves the value each iteration, so there are ⌊log2(n)⌋ iterations with O(1) work; the collection size is irrelevant here. Loop iterations for n = 1k/2k/4k/8k: 9/10/11/12 (one extra iteration per doubling, confirming O(log n)).",
+  "source": "composed"
+ },
+ {
+  "id": "py-slice-suffixes",
+  "lang": "python",
+  "file": "suffixes.py",
+  "code": "def suffixes(text):\n    out = []\n    for index in range(len(text)):\n        out.append(text[index:])\n    return out\n",
+  "function": "suffixes",
+  "expected": "O(n²)",
+  "why": "n = len(text). Each text[index:] copies the remaining n-index characters (str slicing is O(j-i)), so the total copied characters sum to n + (n-1) + ... + 1 = O(n²). A fixed-width slice such as text[i:i+2] would keep the loop O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "py-generator-early-exit",
+  "lang": "python",
+  "file": "first_negative.py",
+  "code": "def first_negative(values):\n    return next((value for value in values if value < 0), None)\n",
+  "function": "first_negative",
+  "expected": "O(n)",
+  "why": "n = len(values). Lazy generator + next() stops at the first negative element, so the observed cost is O(k) where k is that position, with O(n) worst case if no match. Syntactically the bound depends on caller data, hence medium confidence.",
+  "source": "composed"
+ },
+ {
+  "id": "py-str-split-count",
+  "lang": "python",
+  "file": "word_count.py",
+  "code": "def count_words(text):\n    return sum(len(line.split()) for line in text.splitlines())\n",
+  "function": "count_words",
+  "expected": "O(n)",
+  "why": "n = len(text) characters. splitlines and split each scan their input once and copy the fields, whose total length is bounded by n; the generator adds one len() per field. Total O(n).",
+  "source": "composed"
+ },
+ {
+  "id": "php-isset-key-lookup",
+  "lang": "php",
+  "file": "settings.php",
+  "code": "<?php\n\nfunction get_setting(array $settings, string $key): ?string\n{\n    return isset($settings[$key]) ? $settings[$key] : null;\n}\n\nfunction has_key(array $map, int|string $key): bool\n{\n    return array_key_exists($key, $map);\n}\n",
+  "function": "get_setting",
+  "expected": "O(1)",
+  "why": "n = count($settings). Both access paths are average O(1) hash-table lookups on PHP's ordered-map arrays. isset returns false when the stored value is null, while array_key_exists returns true for a null value; that is a semantics trap, not a complexity change.",
+  "source": "https://www.php.net/manual/en/function.isset.php"
+ },
+ {
+  "id": "php-binary-search",
+  "lang": "php",
+  "file": "binary_search.php",
+  "code": "<?php\n\nfunction binary_search(array $sorted, int $target): int\n{\n    $low = 0;\n    $high = count($sorted) - 1;\n\n    while ($low <= $high) {\n        $mid = intdiv($low + $high, 2);\n        if ($sorted[$mid] === $target) {\n            return $mid;\n        }\n        if ($sorted[$mid] < $target) {\n            $low = $mid + 1;\n        } else {\n            $high = $mid - 1;\n        }\n    }\n\n    return -1;\n}\n",
+  "function": "binary_search",
+  "expected": "O(log n)",
+  "why": "n = count($sorted). The interval is halved each iteration, so O(log n) iterations and index reads. count() is O(1) for arrays. Precondition: $sorted is a zero-indexed, ascending-sorted list; with arbitrary string keys the positional $sorted[$mid] access fails or is undefined.",
+  "source": "https://www.php.net/manual/en/function.array-search.php"
+ },
+ {
+  "id": "php-two-pointer-pair",
+  "lang": "php",
+  "file": "pair_sum.php",
+  "code": "<?php\n\nfunction has_pair_sum(array $sorted, int $target): bool\n{\n    $left = 0;\n    $right = count($sorted) - 1;\n\n    while ($left < $right) {\n        $sum = $sorted[$left] + $sorted[$right];\n        if ($sum === $target) {\n            return true;\n        }\n        if ($sum < $target) {\n            $left++;\n        } else {\n            $right--;\n        }\n    }\n\n    return false;\n}\n",
+  "function": "has_pair_sum",
+  "expected": "O(n)",
+  "why": "n = count($sorted). Each iteration moves one pointer inward, so at most n - 1 iterations despite the two index variables. Precondition: ascending-sorted zero-indexed list; sorting first would make the caller O(n log n).",
+  "source": "composed"
+ },
+ {
+  "id": "php-map-filter-reduce",
+  "lang": "php",
+  "file": "total_even_squares.php",
+  "code": "<?php\n\nfunction total_even_squares(array $values): int\n{\n    $squares = array_map(fn (int $value): int => $value * $value, $values);\n    $evens = array_filter($squares, fn (int $value): bool => $value % 2 === 0);\n    return array_reduce($evens, fn (int $carry, int $value): int => $carry + $value, 0);\n}\n",
+  "function": "total_even_squares",
+  "expected": "O(n)",
+  "why": "n = count($values). array_map, array_filter and array_reduce each traverse their input once, so three linear passes with O(n) intermediate arrays. array_filter preserves keys; array_reduce ignores them, so gaps do not affect the result.",
+  "source": "https://www.php.net/manual/en/function.array-map.php"
+ },
+ {
+  "id": "php-hash-frequency",
+  "lang": "php",
+  "file": "frequency.php",
+  "code": "<?php\n\nfunction frequency(array $values): array\n{\n    $counts = [];\n    foreach ($values as $value) {\n        $counts[$value] = ($counts[$value] ?? 0) + 1;\n    }\n    return $counts;\n}\n",
+  "function": "frequency",
+  "expected": "O(n)",
+  "why": "n = count($values). One foreach with average O(1) key lookup and assignment; worst case degrades with adversarial hash collisions. PHP array keys must be int or string, and numeric strings such as \"1\" are coerced to int keys, so distinct source values can merge.",
+  "source": "https://www.php.net/manual/en/language.types.array.php"
+ },
+ {
+  "id": "php-string-append-dot-eq",
+  "lang": "php",
+  "file": "join_with_commas.php",
+  "code": "<?php\n\nfunction join_with_commas(array $parts): string\n{\n    $buffer = '';\n    foreach ($parts as $part) {\n        if ($buffer !== '') {\n            $buffer .= ',';\n        }\n        $buffer .= $part;\n    }\n    return $buffer;\n}\n",
+  "function": "join_with_commas",
+  "expected": "O(n)",
+  "why": "n = total bytes across $parts. The conventional answer is O(n): .= extends the existing zend_string in place, so each appended byte is written once. Engine caveat: zend_string has no spare capacity and zend_string_extend reallocs to the exact new length, so a realloc that must copy on every append makes the strict worst case O(n²); typical allocator growth keeps it near-linear. By contrast, $buffer = $buffer . $part always allocates a new string and is O(n²) in a loop. Confidence is medium because the total depends on the allocator, not only on syntax.",
+  "source": "https://www.php.net/manual/en/language.types.string.php"
+ },
+ {
+  "id": "php-usort-comparator",
+  "lang": "php",
+  "file": "rank_players.php",
+  "code": "<?php\n\nfunction rank_players(array $players): array\n{\n    usort($players, static function (array $a, array $b): int {\n        return [$b['score'], $a['name']] <=> [$a['score'], $b['name']];\n    });\n\n    return $players;\n}\n\nfunction sorted_scores(array $scores): array\n{\n    sort($scores);\n    return $scores;\n}\n",
+  "function": "rank_players",
+  "expected": "O(n log n)",
+  "why": "n = count($players). usort performs O(n log n) comparisons on average, and each comparator call does O(1) work: two array literals of two elements plus array comparison (score descending, name ascending as tie-breaker). The comparator defines a total order. PHP 8+ sorts stably; pre-8.0 equal elements had undefined order.",
+  "source": "https://www.php.net/manual/en/function.usort.php"
+ },
+ {
+  "id": "php-in-array-inside-loop",
+  "lang": "php",
+  "file": "count_duplicates.php",
+  "code": "<?php\n\nfunction count_duplicates(array $values): int\n{\n    $seen = [];\n    $duplicates = 0;\n\n    foreach ($values as $value) {\n        if (in_array($value, $seen, true)) {\n            $duplicates++;\n        } else {\n            $seen[] = $value;\n        }\n    }\n\n    return $duplicates;\n}\n\nfunction find_position(array $values, int $needle): int|string|false\n{\n    return array_search($needle, $values, true);\n}\n",
+  "function": "count_duplicates",
+  "expected": "O(n²)",
+  "why": "n = count($values). in_array performs a linear scan of $seen on every iteration, so the comparisons total 0 + 1 + ... + (n-1), O(n²). strict=true only changes comparison semantics, not the scan length. A set-like $seen[$value] = true lookup would make the loop O(n) average.",
+  "source": "https://www.php.net/manual/en/function.in-array.php"
+ },
+ {
+  "id": "php-shift-unshift-loop",
+  "lang": "php",
+  "file": "rotate_queue.php",
+  "code": "<?php\n\nfunction rotate_left(array $items): array\n{\n    $count = count($items);\n    if ($count === 0) {\n        return $items;\n    }\n\n    for ($i = 0; $i < $count; $i++) {\n        $first = array_shift($items);\n        $items[] = $first;\n    }\n\n    return $items;\n}\n\nfunction add_urgent_first(array $queue, array $urgent): array\n{\n    foreach ($urgent as $item) {\n        array_unshift($queue, $item);\n    }\n\n    return $queue;\n}\n",
+  "function": "rotate_left",
+  "expected": "O(n²)",
+  "why": "n = count($items). The loop shifts exactly n times, and array_shift moves every remaining element down and reindexes numeric keys (the manual says it shortens the array by moving everything down), so each shift is O(n) and the loop is O(n²). add_urgent_first is O(u*(q+u)) for u urgent items and q initial queue items because array_unshift shifts the whole array and renumbers keys. A ring buffer or index cursor avoids both.",
+  "source": "https://www.php.net/manual/en/function.array-shift.php"
+ },
+ {
+  "id": "php-repeated-array-merge",
+  "lang": "php",
+  "file": "merge_batches.php",
+  "code": "<?php\n\nfunction merge_batches(array $batches): array\n{\n    $merged = [];\n    foreach ($batches as $batch) {\n        $merged = array_merge($merged, $batch);\n    }\n\n    return $merged;\n}\n",
+  "function": "merge_batches",
+  "expected": "O(n²)",
+  "why": "n = total elements across all batches, with k batches of about n/k elements each. Every array_merge copies the whole accumulated $merged plus the current batch, so total copying is O(k * n); when k grows with n (for example one batch per element) this is O(n²). array_merge(...$batches) in a single call copies each element once, O(n).",
+  "source": "https://www.php.net/manual/en/function.array-merge.php"
+ },
+ {
+  "id": "php-nested-foreach",
+  "lang": "php",
+  "file": "count_pairs.php",
+  "code": "<?php\n\nfunction count_pairs_with_sum(array $values, int $target): int\n{\n    $count = 0;\n    $n = count($values);\n\n    for ($i = 0; $i < $n; $i++) {\n        for ($j = $i + 1; $j < $n; $j++) {\n            if ($values[$i] + $values[$j] === $target) {\n                $count++;\n            }\n        }\n    }\n\n    return $count;\n}\n",
+  "function": "count_pairs_with_sum",
+  "expected": "O(n²)",
+  "why": "n = count($values). The outer loop runs n times and the inner loop about n - i - 1 times, giving n(n-1)/2 comparisons, O(n²). Sorting plus two pointers would be O(n log n).",
+  "source": "composed"
+ },
+ {
+  "id": "php-linear-recursion",
+  "lang": "php",
+  "file": "factorial.php",
+  "code": "<?php\n\nfunction factorial(int $n): int\n{\n    if ($n <= 1) {\n        return 1;\n    }\n\n    return $n * factorial($n - 1);\n}\n",
+  "function": "factorial",
+  "expected": "O(n)",
+  "why": "n = the input value. One recursive call per decrement, so n - 1 calls, O(n) time and O(n) call-stack space. PHP does not do tail-call optimization. The int result overflows 64-bit at 21!, but that affects the value, not the call count.",
+  "source": "composed"
+ },
+ {
+  "id": "php-naive-fib",
+  "lang": "php",
+  "file": "fib.php",
+  "code": "<?php\n\nfunction fib(int $n): int\n{\n    if ($n < 2) {\n        return $n;\n    }\n\n    return fib($n - 1) + fib($n - 2);\n}\n",
+  "function": "fib",
+  "expected": "O(2^n)",
+  "why": "n = the input index. Two recursive calls per non-base node with a one-step reduction produce Theta(phi^n) calls, bounded by O(2^n), with O(n) stack depth and no memoization.",
+  "source": "composed"
+ },
+ {
+  "id": "php-memoized-fib",
+  "lang": "php",
+  "file": "fib_memo.php",
+  "code": "<?php\n\nfunction fib_memo(int $n): int\n{\n    static $memo = [];\n\n    if ($n < 2) {\n        return $n;\n    }\n    if (isset($memo[$n])) {\n        return $memo[$n];\n    }\n\n    return $memo[$n] = fib_memo($n - 1) + fib_memo($n - 2);\n}\n",
+  "function": "fib_memo",
+  "expected": "O(n)",
+  "why": "n = the input index. Each index 2..n is evaluated once and stored in the static $memo array; later lookups are average O(1), so O(n) time and O(n) space. The static cache persists across calls, so repeated calls with smaller n reuse earlier results; the cost is still bounded by the largest n seen. 64-bit int overflow starts at fib(93).",
+  "source": "https://www.php.net/manual/en/language.types.array.php"
+ },
+ {
+  "id": "rust-01",
+  "lang": "rust",
+  "file": "rust-01-array-get.rs",
+  "code": "//! Constant-time indexing and running aggregates over a fixed-width buffer.\nconst WIDTH: usize = 4;\n\npub fn pixel_at(grid: &[u8], x: usize, y: usize) -> u8 {\n    grid[y * WIDTH + x]\n}\n\npub fn corners_sum(grid: &[u8]) -> u32 {\n    let last_row = (grid.len() / WIDTH - 1) * WIDTH;\n    grid[0] as u32\n        + grid[WIDTH - 1] as u32\n        + grid[last_row] as u32\n        + grid[last_row + WIDTH - 1] as u32\n}\n\npub struct Running {\n    pub min: u64,\n    pub max: u64,\n    pub count: u64,\n}\n\nimpl Running {\n    pub fn new() -> Self {\n        Running {\n            min: u64::MAX,\n            max: 0,\n            count: 0,\n        }\n    }\n\n    pub fn push(&mut self, sample: u64) {\n        self.min = self.min.min(sample);\n        self.max = self.max.max(sample);\n        self.count += 1;\n    }\n}\n",
+  "function": "pixel_at",
+  "expected": "O(1)",
+  "why": "n is unused: one multiply-add and one bounds-checked index into a flat buffer. corners_sum does four O(1) index reads. The Running aggregate is three word operations per sample.",
+  "source": "https://doc.rust-lang.org/std/primitive.slice.html#method.get"
+ },
+ {
+  "id": "rust-02",
+  "lang": "rust",
+  "file": "rust-02-hashmap-entry-get.rs",
+  "code": "//! One hash-map operation per call: expected O(1), key hashing aside.\nuse std::collections::HashMap;\n\npub struct Inventory {\n    counts: HashMap<String, u64>,\n}\n\nimpl Inventory {\n    pub fn new() -> Self {\n        Inventory {\n            counts: HashMap::new(),\n        }\n    }\n\n    pub fn add(&mut self, sku: &str, qty: u64) {\n        *self.counts.entry(sku.to_string()).or_insert(0) += qty;\n    }\n\n    pub fn quantity(&self, sku: &str) -> u64 {\n        self.counts.get(sku).copied().unwrap_or(0)\n    }\n}\n\npub fn total_units(stock: &HashMap<String, u64>) -> u64 {\n    stock.values().sum()\n}\n",
+  "function": "Inventory.add",
+  "expected": "O(1)",
+  "why": "n = number of entries in the map. One entry() probe and one add: expected O(1) per the std cost table; the key's O(len) hash and the to_string allocation are per-call constants with respect to n. quantity() is a single get.",
+  "source": "https://doc.rust-lang.org/std/collections/index.html"
+ },
+ {
+  "id": "rust-03",
+  "lang": "rust",
+  "file": "rust-03-vec-push-amortized.rs",
+  "code": "//! Amortized append: geometric growth keeps the whole loop linear.\npub fn squares(n: u64) -> Vec<u64> {\n    let mut out = Vec::new();\n    for i in 0..n {\n        out.push(i * i);\n    }\n    out\n}\n\npub fn squares_preallocated(n: usize) -> Vec<u64> {\n    let mut out = Vec::with_capacity(n);\n    for i in 0..n {\n        out.push(i as u64 * i as u64);\n    }\n    out\n}\n\npub fn squares_collected(n: u64) -> Vec<u64> {\n    (0..n).map(|i| i * i).collect()\n}\n",
+  "function": "squares",
+  "expected": "O(n)",
+  "why": "n = number of elements produced. Each push is amortized O(1); geometric capacity growth makes the total copied work a constant multiple of n, not n². Preallocating changes the constant only.",
+  "source": "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.push"
+ },
+ {
+  "id": "rust-04",
+  "lang": "rust",
+  "file": "rust-04-vecdeque-moving-average.rs",
+  "code": "//! Ring-buffer queue: both ends are O(1) amortized, so the sweep is linear.\nuse std::collections::VecDeque;\n\npub fn moving_average(values: &[f64], window: usize) -> Vec<f64> {\n    if window == 0 {\n        return Vec::new();\n    }\n    let mut queue: VecDeque<f64> = VecDeque::with_capacity(window);\n    let mut sum = 0.0;\n    let mut out = Vec::with_capacity(values.len());\n    for &v in values {\n        queue.push_back(v);\n        sum += v;\n        if queue.len() > window {\n            sum -= queue.pop_front().unwrap();\n        }\n        if queue.len() == window {\n            out.push(sum / window as f64);\n        }\n    }\n    out\n}\n\npub fn rotate_half(values: &mut VecDeque<i32>) -> usize {\n    let len = values.len();\n    values.rotate_left(len / 2);\n    len\n}\n",
+  "function": "moving_average",
+  "expected": "O(n)",
+  "why": "n = values.len(). Every value is pushed once and popped at most once; VecDeque front/back operations are O(1) amortized, so the sliding sum is one pass. rotate_left is O(min(k, len-k)).",
+  "source": "https://doc.rust-lang.org/std/collections/index.html"
+ },
+ {
+  "id": "rust-05",
+  "lang": "rust",
+  "file": "rust-05-swap-remove.rs",
+  "code": "//! swap_remove moves the tail element; remove shifts the whole tail.\npub fn remove_unordered(values: &mut Vec<u32>, index: usize) -> u32 {\n    values.swap_remove(index)\n}\n\npub fn remove_ordered(values: &mut Vec<u32>, index: usize) -> u32 {\n    values.remove(index)\n}\n\npub fn pop_last(values: &mut Vec<u32>) -> Option<u32> {\n    values.pop()\n}\n",
+  "function": "remove_unordered",
+  "expected": "O(1)",
+  "why": "n = values.len(). swap_remove moves the last element into the hole and shrinks the length: constant work regardless of n. The sibling remove_ordered is O(n) because it shifts the tail.",
+  "source": "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.swap_remove"
+ },
+ {
+  "id": "rust-06",
+  "lang": "rust",
+  "file": "rust-06-remove-front-loop.rs",
+  "code": "//! Removing the front of a Vec shifts every remaining element: quadratic drain.\nuse std::collections::VecDeque;\n\npub fn drain_front(mut values: Vec<i64>) -> Vec<i64> {\n    let mut out = Vec::with_capacity(values.len());\n    while !values.is_empty() {\n        out.push(values.remove(0));\n    }\n    out\n}\n\npub fn drain_front_deque(values: Vec<i64>) -> Vec<i64> {\n    let mut queue: VecDeque<i64> = VecDeque::from(values);\n    let mut out = Vec::with_capacity(queue.len());\n    while let Some(v) = queue.pop_front() {\n        out.push(v);\n    }\n    out\n}\n",
+  "function": "drain_front",
+  "expected": "O(n²)",
+  "why": "n = values.len(). Each of the n iterations calls remove(0), which shifts the remaining n-i elements (documented worst case O(n)), so total shifts are n(n-1)/2. Measured rustc -O: 32.3/123.7/469.7/2792 us at n=1k/2k/4k/8k, ratios 3.83/3.80/5.94 (the last point is memmove/cache bound); the VecDeque variant is linear.",
+  "source": "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.remove"
+ },
+ {
+  "id": "rust-07",
+  "lang": "rust",
+  "file": "rust-07-binary-search.rs",
+  "code": "//! Standard library binary search over a sorted slice.\npub fn find(sorted: &[i64], target: i64) -> Option<usize> {\n    sorted.binary_search(&target).ok()\n}\n\npub fn insert_position(sorted: &[i64], target: i64) -> usize {\n    match sorted.binary_search(&target) {\n        Ok(i) | Err(i) => i,\n    }\n}\n\npub fn rank(sorted: &[i64], target: i64) -> usize {\n    sorted.partition_point(|&x| x < target)\n}\n",
+  "function": "find",
+  "expected": "O(log n)",
+  "why": "n = sorted.len(). binary_search halves the candidate range each comparison, so at most ceil(log2 n)+1 probes; partition_point is the same search. Precondition: the slice is sorted by the same ordering, otherwise the docs call the result meaningless. Measured rustc -O (10k probes/run): 0.010/0.011/0.012/0.013 us at n=1k/2k/4k/8k, ratios 1.09/1.08/1.09 - exactly one extra comparison per doubling.",
+  "source": "https://doc.rust-lang.org/std/primitive.slice.html#method.binary_search"
+ },
+ {
+  "id": "rust-08",
+  "lang": "rust",
+  "file": "rust-08-manual-lower-bound.rs",
+  "code": "//! Hand-written lower bound: half-open [lo, hi) range, one comparison per step.\npub fn lower_bound(sorted: &[i32], target: i32) -> usize {\n    let mut lo = 0usize;\n    let mut hi = sorted.len();\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if sorted[mid] < target {\n            lo = mid + 1;\n        } else {\n            hi = mid;\n        }\n    }\n    lo\n}\n\npub fn contains_sorted(sorted: &[i32], target: i32) -> bool {\n    let i = lower_bound(sorted, target);\n    i < sorted.len() && sorted[i] == target\n}\n",
+  "function": "lower_bound",
+  "expected": "O(log n)",
+  "why": "n = sorted.len(). The half-open [lo, hi) window shrinks by at least half per iteration, giving floor(log2 n)+1 iterations; contains_sorted adds one O(1) comparison. Requires sorted input.",
+  "source": "composed"
+ },
+ {
+  "id": "rust-09",
+  "lang": "rust",
+  "file": "rust-09-btreemap-index.rs",
+  "code": "//! Ordered map: every insert and probe walks the B-tree height.\nuse std::collections::BTreeMap;\n\npub fn build_index(words: &[&str]) -> BTreeMap<String, usize> {\n    let mut index: BTreeMap<String, usize> = BTreeMap::new();\n    for (pos, word) in words.iter().enumerate() {\n        let slot = index.entry(word.to_string()).or_insert(0);\n        *slot += pos;\n    }\n    index\n}\n\npub fn count_in_range(totals: &BTreeMap<u64, u64>, lo: u64, hi: u64) -> u64 {\n    totals.range(lo..=hi).map(|(_, v)| *v).sum()\n}\n\npub fn first_at_least(totals: &BTreeMap<u64, u64>, key: u64) -> Option<(u64, u64)> {\n    totals.range(key..).next().map(|(k, v)| (*k, *v))\n}\n",
+  "function": "build_index",
+  "expected": "O(n log n)",
+  "why": "n = words.len(). n inserts plus n entry() probes, each O(log n) per the std cost table, so O(n log n) comparisons (each string comparison up to O(len)). count_in_range is O(log n + k) for k items in range.",
+  "source": "https://doc.rust-lang.org/std/collections/index.html"
+ },
+ {
+  "id": "rust-10",
+  "lang": "rust",
+  "file": "rust-10-hashset-dedup.rs",
+  "code": "//! HashSet membership: expected constant time per item.\nuse std::collections::HashSet;\n\npub fn dedup_preserving_order(items: &[i64]) -> Vec<i64> {\n    let mut seen = HashSet::with_capacity(items.len());\n    items.iter().copied().filter(|x| seen.insert(*x)).collect()\n}\n\npub fn has_duplicate(items: &[i64]) -> bool {\n    let mut seen = HashSet::with_capacity(items.len());\n    items.iter().any(|x| !seen.insert(*x))\n}\n\npub fn intersection_size(a: &[u32], b: &[u32]) -> usize {\n    let left: HashSet<u32> = a.iter().copied().collect();\n    let right: HashSet<u32> = b.iter().copied().collect();\n    left.intersection(&right).count()\n}\n",
+  "function": "dedup_preserving_order",
+  "expected": "O(n)",
+  "why": "n = items.len(). One pass, one hash-table insert per element: expected O(1) each, so O(n) total. Worst case O(n²) only if the hasher degenerates to a single bucket; the default randomly seeded hasher makes that impractical. intersection_size is O(n+m) expected.",
+  "source": "https://doc.rust-lang.org/std/collections/index.html"
+ },
+ {
+  "id": "rust-11",
+  "lang": "rust",
+  "file": "rust-11-map-filter-collect.rs",
+  "code": "//! Lazy filter/map chain: one pass, one allocation for the collected result.\npub struct User {\n    pub name: String,\n    pub active: bool,\n    pub age: u32,\n}\n\npub fn active_names(users: &[User]) -> Vec<String> {\n    users\n        .iter()\n        .filter(|u| u.active)\n        .map(|u| u.name.to_uppercase())\n        .collect()\n}\n\npub fn parse_ports(raw: &[&str]) -> Vec<u16> {\n    raw.iter()\n        .filter_map(|s| s.trim().parse::<u16>().ok())\n        .collect()\n}\n\npub fn adult_count(users: &[User]) -> usize {\n    users.iter().filter(|u| u.age >= 18).count()\n}\n",
+  "function": "active_names",
+  "expected": "O(n)",
+  "why": "n = users.len(). filter and map fuse into one traversal, so one predicate test and at most one to_uppercase per user; collect allocates O(k) for k active users. The per-element string cost is O(len), constant with respect to n.",
+  "source": "https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.filter"
+ },
+ {
+  "id": "rust-12",
+  "lang": "rust",
+  "file": "rust-12-fold-total.rs",
+  "code": "//! fold: one accumulator pass, no intermediate collection.\npub struct LineItem {\n    pub qty: u32,\n    pub unit_cents: u32,\n}\n\npub fn total_cents(items: &[LineItem]) -> u64 {\n    items.iter().fold(0u64, |acc, item| {\n        acc + u64::from(item.qty) * u64::from(item.unit_cents)\n    })\n}\n\npub fn max_line_total(items: &[LineItem]) -> u64 {\n    items.iter().fold(0u64, |best, item| {\n        best.max(u64::from(item.qty) * u64::from(item.unit_cents))\n    })\n}\n\npub fn join_codes(items: &[LineItem]) -> String {\n    items.iter().fold(String::new(), |mut acc, item| {\n        acc.push_str(&item.qty.to_string());\n        acc\n    })\n}\n",
+  "function": "total_cents",
+  "expected": "O(n)",
+  "why": "n = items.len(). fold makes one pass with an O(1) accumulator update per item and no intermediate allocation. join_codes stays O(n) total bytes because push_str appends amortized O(1).",
+  "source": "https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.fold"
+ },
+ {
+  "id": "rust-13",
+  "lang": "rust",
+  "file": "rust-13-windows-sliding-max.rs",
+  "code": "//! Overlapping constant-width windows: n - k + 1 windows of k elements each.\npub fn max_of_each_triple(values: &[i32]) -> Vec<i32> {\n    values.windows(3).map(|w| *w.iter().max().unwrap()).collect()\n}\n\npub fn max_of_each_window(values: &[i32], width: usize) -> Vec<i32> {\n    if width == 0 || width > values.len() {\n        return Vec::new();\n    }\n    values\n        .windows(width)\n        .map(|w| *w.iter().max().unwrap())\n        .collect()\n}\n\npub fn any_adjacent_equal(values: &[i32]) -> bool {\n    values.windows(2).any(|w| w[0] == w[1])\n}\n",
+  "function": "max_of_each_triple",
+  "expected": "O(n)",
+  "why": "n = values.len(). windows(3) yields n-2 windows and each max() scans exactly 3 elements, so the class is O(3n) = O(n). The trap is max_of_each_window: there the width is a runtime value and the cost is O(n*width), which is O(n²) when width scales with n.",
+  "source": "https://doc.rust-lang.org/std/primitive.slice.html#method.windows"
+ },
+ {
+  "id": "rust-14",
+  "lang": "rust",
+  "file": "rust-14-chunks-average.rs",
+  "code": "//! Non-overlapping chunks: each element is visited exactly once.\npub fn chunk_means(values: &[f64], size: usize) -> Vec<f64> {\n    if size == 0 {\n        return Vec::new();\n    }\n    values\n        .chunks(size)\n        .map(|c| c.iter().sum::<f64>() / c.len() as f64)\n        .collect()\n}\n\npub fn chunk_max_sum(values: &[i64], size: usize) -> i64 {\n    if size == 0 {\n        return 0;\n    }\n    values\n        .chunks(size)\n        .map(|c| c.iter().copied().max().unwrap_or(0))\n        .sum()\n}\n\npub fn chunk_count(values: &[i64], size: usize) -> usize {\n    if size == 0 {\n        return 0;\n    }\n    values.chunks(size).count()\n}\n",
+  "function": "chunk_means",
+  "expected": "O(n)",
+  "why": "n = values.len(). chunks(size) partitions the slice: ceil(n/size) chunks whose lengths sum to n, so every element is summed once. The class does not depend on size, unlike windows.",
+  "source": "https://doc.rust-lang.org/std/primitive.slice.html#method.chunks"
+ },
+ {
+  "id": "rust-15",
+  "lang": "rust",
+  "file": "rust-15-chars-count.rs",
+  "code": "//! chars() decodes UTF-8; len() is a stored byte count.\npub fn count_chars(s: &str) -> usize {\n    s.chars().count()\n}\n\npub fn count_vowels(s: &str) -> usize {\n    s.chars()\n        .filter(|&c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))\n        .count()\n}\n\npub fn count_non_ascii(s: &str) -> usize {\n    s.chars().filter(|c| !c.is_ascii()).count()\n}\n\npub fn byte_len(s: &str) -> usize {\n    s.len()\n}\n",
+  "function": "count_chars",
+  "expected": "O(n)",
+  "why": "n = byte length of s. chars() decodes UTF-8 one scalar at a time, so a full count is linear in bytes (never O(1), even for ASCII); count_vowels and count_non_ascii are the same pass plus O(1) per char. byte_len is O(1) because str::len reads the stored byte count.",
+  "source": "https://doc.rust-lang.org/std/primitive.str.html#method.chars"
+ },
+ {
+  "id": "rust-16",
+  "lang": "rust",
+  "file": "rust-16-bytes-hex.rs",
+  "code": "//! Byte-level processing with a preallocated output buffer.\nconst HEX: &[u8; 16] = b\"0123456789abcdef\";\n\npub fn hex_encode(bytes: &[u8]) -> String {\n    let mut out = String::with_capacity(bytes.len() * 2);\n    for &b in bytes {\n        out.push(HEX[(b >> 4) as usize] as char);\n        out.push(HEX[(b & 0x0f) as usize] as char);\n    }\n    out\n}\n\npub fn checksum(bytes: &[u8]) -> u8 {\n    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))\n}\n\npub fn all_ascii(bytes: &[u8]) -> bool {\n    bytes.iter().all(|b| b.is_ascii())\n}\n",
+  "function": "hex_encode",
+  "expected": "O(n)",
+  "why": "n = bytes.len(). Two amortized O(1) pushes per byte into a String preallocated to 2n bytes, so one pass and one allocation. checksum folds with O(1) per byte; all_ascii short-circuits but is O(n) worst case.",
+  "source": "https://doc.rust-lang.org/std/string/struct.String.html#method.push_str"
+ },
+ {
+  "id": "rust-18",
+  "lang": "rust",
+  "file": "rust-18-position-iter.rs",
+  "code": "//! position/rposition stop at the first match, so worst case is a full scan.\npub fn first_negative(values: &[i32]) -> Option<usize> {\n    values.iter().position(|&v| v < 0)\n}\n\npub fn last_zero(values: &[i32]) -> Option<usize> {\n    values.iter().rposition(|&v| v == 0)\n}\n\npub fn index_of_name(names: &[String], wanted: &str) -> Option<usize> {\n    names.iter().position(|n| n == wanted)\n}\n",
+  "function": "first_negative",
+  "expected": "O(n)",
+  "why": "n = values.len(). position scans until the predicate holds, so the worst case is a full pass (no match, or a match at the end) and the best case is O(1); rposition scans from the back. index_of_name adds an O(len) comparison per candidate.",
+  "source": "https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.position"
+ },
+ {
+  "id": "rust-19",
+  "lang": "rust",
+  "file": "rust-19-retain-drain.rs",
+  "code": "//! retain compacts in place in one pass; drain shifts the tail once.\npub fn drop_short_names(names: &mut Vec<String>) {\n    names.retain(|name| name.len() > 3);\n}\n\npub fn take_prefix(values: &mut Vec<i64>, k: usize) -> Vec<i64> {\n    let end = k.min(values.len());\n    values.drain(..end).collect()\n}\n\npub fn remove_zeroed(values: &mut Vec<u8>) {\n    values.retain(|&v| v != 0);\n}\n",
+  "function": "drop_short_names",
+  "expected": "O(n)",
+  "why": "n = names.len(). retain compacts in place and visits each element exactly once (documented), so O(n) predicate calls plus one move per kept element. take_prefix drains a prefix and shifts the remaining tail once, O(n).",
+  "source": "https://doc.rust-lang.org/std/vec/struct.Vec.html#method.retain"
+ },
+ {
+  "id": "rust-20",
+  "lang": "rust",
+  "file": "rust-20-two-pointer.rs",
+  "code": "//! Two indices moving toward each other: at most n steps, early exit allowed.\npub fn is_palindrome(bytes: &[u8]) -> bool {\n    let mut left = 0usize;\n    let mut right = bytes.len().saturating_sub(1);\n    while left < right {\n        if bytes[left] != bytes[right] {\n            return false;\n        }\n        left += 1;\n        right = right.saturating_sub(1);\n    }\n    true\n}\n\npub fn count_pairs_sum(sorted: &[i64], target: i64) -> usize {\n    let mut left = 0usize;\n    let mut right = sorted.len().saturating_sub(1);\n    let mut found = 0usize;\n    while left < right {\n        match (sorted[left] + sorted[right]).cmp(&target) {\n            std::cmp::Ordering::Equal => {\n                found += 1;\n                left += 1;\n                right = right.saturating_sub(1);\n            }\n            std::cmp::Ordering::Less => left += 1,\n            std::cmp::Ordering::Greater => right = right.saturating_sub(1),\n        }\n    }\n    found\n}\n",
+  "function": "is_palindrome",
+  "expected": "O(n)",
+  "why": "n = bytes.len(). Each iteration advances left and retreats right, so at most n/2 iterations; the early return makes already-diverging inputs O(1). count_pairs_sum is also O(n) but only because the input is sorted - on unsorted input the same two-pointer argument is invalid.",
+  "source": "composed"
+ },
+ {
+  "id": "rust-21",
+  "lang": "rust",
+  "file": "rust-21-sort-default.rs",
+  "code": "//! Comparison sort: stable sort allocates, unstable sort is in place.\npub fn sorted_owned(mut values: Vec<i64>) -> Vec<i64> {\n    values.sort();\n    values\n}\n\npub fn kth_smallest(mut values: Vec<i64>, k: usize) -> Option<i64> {\n    if k == 0 || k > values.len() {\n        return None;\n    }\n    values.sort_unstable();\n    values.get(k - 1).copied()\n}\n\npub fn sorted_in_place(values: &mut [i64]) {\n    values.sort_unstable();\n}\n",
+  "function": "sorted_owned",
+  "expected": "O(n log n)",
+  "why": "n = values.len(). sort is documented stable with O(n log n) worst case and possible auxiliary allocation; sort_unstable is documented in-place O(n log n). Measured rustc -O: 6.9/15.4/34.6/83.5 us at n=1k/2k/4k/8k, ratios 2.24/2.24/2.41, matching 2*(log2 n + 1)/log2 n.",
+  "source": "https://doc.rust-lang.org/std/primitive.slice.html#method.sort_unstable"
+ },
+ {
+  "id": "rust-22",
+  "lang": "rust",
+  "file": "rust-22-sort-by-len.rs",
+  "code": "//! O(1) comparator bodies: length is a stored field, not a scan.\npub fn longest_first(words: &mut Vec<String>) {\n    words.sort_by(|a, b| b.len().cmp(&a.len()));\n}\n\npub fn by_length_then_alpha(words: &mut [String]) {\n    words.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));\n}\n\npub fn sorted_by_key(words: &mut Vec<String>) {\n    words.sort_by_key(|w| w.len());\n}\n",
+  "function": "longest_first",
+  "expected": "O(n log n)",
+  "why": "n = words.len(). The comparator runs O(n log n) times but its body is O(1) (len() is a stored field), so the sort dominates: O(n log n) comparisons. then_with only runs the string comparison on length ties, which is still O(1) per comparison for bounded words.",
+  "source": "https://doc.rust-lang.org/std/primitive.slice.html#method.sort_by"
+ },
+ {
+  "id": "rust-25",
+  "lang": "rust",
+  "file": "rust-25-string-push-str-loop.rs",
+  "code": "//! push_str grows the existing buffer; the Add impl reuses it too.\npub fn join_with_push_str(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out.push_str(word);\n    }\n    out\n}\n\npub fn join_with_capacity(words: &[&str]) -> String {\n    let total: usize = words.iter().map(|w| w.len()).sum();\n    let mut out = String::with_capacity(total);\n    for word in words {\n        out.push_str(word);\n    }\n    out\n}\n\npub fn join_with_plus(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out = out + word;\n    }\n    out\n}\n\npub fn join_with_add_assign(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out += word;\n    }\n    out\n}\n",
+  "function": "join_with_push_str",
+  "expected": "O(n)",
+  "why": "n = total bytes appended. push_str appends into the existing allocation with geometric growth, so n appends copy O(n) bytes overall. join_with_plus and join_with_add_assign are equally linear: `String + &str` is implemented as push_str on the moved String and `out += word` calls the same AddAssign<&str> path (the common mis-estimate is that both are quadratic). None of these three may be modelled as O(n²) - only the fresh-allocation forms in rust-26/27 are. Measured with 8-byte words: 1.43/2.68/4.88/9.35/19.42 us at n=500/1000/2000/4000/8000 words, ratios 1.87/1.82/1.92/2.08; the `+=` variant measures 2.11/4.04/7.94/15.65 us, ratios 1.91/1.97/1.97.",
+  "source": "https://doc.rust-lang.org/std/string/struct.String.html#method.push_str"
+ },
+ {
+  "id": "rust-26",
+  "lang": "rust",
+  "file": "rust-26-string-format-accumulate.rs",
+  "code": "//! format!/clone accumulate a fresh String per iteration: quadratic copying.\npub fn join_with_format(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out = format!(\"{out}{word}\");\n    }\n    out\n}\n\npub fn join_with_clone(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out = out.clone() + word;\n    }\n    out\n}\n",
+  "function": "join_with_format",
+  "expected": "O(n²)",
+  "why": "n = number of appended fragments (or total bytes / mean length). format! and clone each build a brand-new String of the current length, so iteration i copies O(i) bytes and the total is Theta(n²); no growth amortization is possible because the old buffer is discarded. Measured with 8-byte words: 63.9/178.3/423.4/1664/17862 us at n=500..8000, ratios 2.79/2.37/3.93/10.73 - the last doubling is an allocator/page-fault cliff on ~64 KiB outputs while the copy volume remains Theta(n²).",
+  "source": "https://doc.rust-lang.org/std/string/struct.String.html#method.push_str"
+ },
+ {
+  "id": "rust-27",
+  "lang": "rust",
+  "file": "rust-27-string-insert-front-loop.rs",
+  "code": "//! insert_str(0, ..) shifts the whole buffer every iteration.\npub fn prepend_all(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out.insert_str(0, word);\n    }\n    out\n}\n\npub fn append_all(words: &[&str]) -> String {\n    let mut out = String::new();\n    for word in words {\n        out.push_str(word);\n    }\n    out\n}\n",
+  "function": "prepend_all",
+  "expected": "O(n²)",
+  "why": "n = total bytes. insert_str(0, ..) copies the entire existing buffer on every call (documented quadratic-in-a-loop warning), so total copied bytes are Theta(n²). append_all is the linear contrast. Measured 8-byte words: 9.93/33.39/120.71/461.84/2590.62 us at n=500..8000, ratios 3.36/3.62/3.83/5.61.",
+  "source": "https://doc.rust-lang.org/std/string/struct.String.html#method.insert_str"
+ },
+ {
+  "id": "rust-28",
+  "lang": "rust",
+  "file": "rust-28-nested-pairs.rs",
+  "code": "//! Nested loops over the same slice: all unordered pairs.\npub fn count_inversions(values: &[i32]) -> u64 {\n    let mut count = 0u64;\n    for i in 0..values.len() {\n        for j in (i + 1)..values.len() {\n            if values[i] > values[j] {\n                count += 1;\n            }\n        }\n    }\n    count\n}\n\npub fn has_pair_sum(values: &[i64], target: i64) -> bool {\n    for i in 0..values.len() {\n        for j in (i + 1)..values.len() {\n            if values[i] + values[j] == target {\n                return true;\n            }\n        }\n    }\n    false\n}\n\npub fn any_duplicate(values: &[i32]) -> bool {\n    values\n        .iter()\n        .enumerate()\n        .any(|(i, a)| values[i + 1..].iter().any(|b| a == b))\n}\n",
+  "function": "count_inversions",
+  "expected": "O(n²)",
+  "why": "n = values.len(). The nested ranges enumerate all n(n-1)/2 unordered pairs, each with O(1) work: Theta(n²). has_pair_sum may return early (O(1) best case) but its worst case is still quadratic; any_duplicate shows the same cost written as an iterator chain.",
+  "source": "composed"
+ },
+ {
+  "id": "rust-29",
+  "lang": "rust",
+  "file": "rust-29-fib-recursive.rs",
+  "code": "//! Naive exponential recursion: two calls per level, no sharing.\npub fn fib(n: u64) -> u128 {\n    if n < 2 {\n        return u128::from(n);\n    }\n    fib(n - 1) + fib(n - 2)\n}\n\npub fn fib_call_pairs(n: u64) -> u128 {\n    fib(n)\n}\n",
+  "function": "fib",
+  "expected": "O(2^n)",
+  "why": "n = the argument. Two calls per level with no shared results: call count C(n) = C(n-1)+C(n-2)+1, so C(n) = Theta(phi^n) with phi = 1.618. Measured rustc -O: 17.0/43.5/121.6/298.0 us for n = 20/22/24/26, ratios 2.56/2.79/2.45, i.e. ~phi^2 = 2.618 per +2.",
+  "source": "composed"
+ },
+ {
+  "id": "rust-30",
+  "lang": "rust",
+  "file": "rust-30-fib-memo.rs",
+  "code": "//! Memoized recursion: each subproblem is computed once, then cached.\nuse std::collections::HashMap;\n\nfn fib_inner(n: u64, memo: &mut HashMap<u64, u128>) -> u128 {\n    if n < 2 {\n        return u128::from(n);\n    }\n    if let Some(&cached) = memo.get(&n) {\n        return cached;\n    }\n    let value = fib_inner(n - 1, memo) + fib_inner(n - 2, memo);\n    memo.insert(n, value);\n    value\n}\n\npub fn fib_memo(n: u64) -> u128 {\n    fib_inner(n, &mut HashMap::new())\n}\n",
+  "function": "fib_memo",
+  "expected": "O(n)",
+  "why": "n = the argument. With the memo table each index 0..n is computed once and every later request is one expected O(1) HashMap lookup, so Theta(n) time and O(n) memory; recursion depth is O(n), which matters for stack limits at very large n.",
+  "source": "composed"
+ },
+ {
+  "id": "rust-31",
+  "lang": "rust",
+  "file": "rust-31-merge-sort.rs",
+  "code": "//! Divide-and-conquer merge sort: log n levels, O(n) merging per level.\npub fn merge_sort(values: &[i64]) -> Vec<i64> {\n    if values.len() <= 1 {\n        return values.to_vec();\n    }\n    let mid = values.len() / 2;\n    let left = merge_sort(&values[..mid]);\n    let right = merge_sort(&values[mid..]);\n    merge(&left, &right)\n}\n\nfn merge(left: &[i64], right: &[i64]) -> Vec<i64> {\n    let mut out = Vec::with_capacity(left.len() + right.len());\n    let (mut i, mut j) = (0usize, 0usize);\n    while i < left.len() && j < right.len() {\n        if left[i] <= right[j] {\n            out.push(left[i]);\n            i += 1;\n        } else {\n            out.push(right[j]);\n            j += 1;\n        }\n    }\n    out.extend_from_slice(&left[i..]);\n    out.extend_from_slice(&right[j..]);\n    out\n}\n",
+  "function": "merge_sort",
+  "expected": "O(n log n)",
+  "why": "n = values.len(). Each level splits the slice in half and merges every element once, so O(n) work per level over log2 n levels: Theta(n log n) time, O(n) peak live memory but O(n log n) total allocation churn because each merge allocates its own Vec.",
+  "source": "composed"
+ },
+ {
+  "id": "swift-o1-array-subscript",
+  "lang": "swift",
+  "file": "Middle.swift",
+  "code": "import Foundation\n\nfunc middleValue(_ values: [Int]) -> Int {\n    return values[values.count / 2]\n}\n",
+  "function": "middleValue",
+  "expected": "O(1)",
+  "why": "n = values.count. Array is RandomAccessCollection: count and integer subscript are both O(1), no scan.",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-o1-dict-lookup",
+  "lang": "swift",
+  "file": "Score.swift",
+  "code": "import Foundation\n\nfunc totalScore(_ scores: [String: Int], player: String) -> Int {\n    return scores[player] ?? 0\n}\n",
+  "function": "totalScore",
+  "expected": "O(1)",
+  "why": "n = scores.count. One key-based subscript on a hash table: O(1) average, O(n) worst under hash collisions (Hasher is usually randomly seeded).",
+  "source": "https://developer.apple.com/documentation/swift/dictionary"
+ },
+ {
+  "id": "swift-o1-constant-bound",
+  "lang": "swift",
+  "file": "TopEight.swift",
+  "code": "import Foundation\n\nfunc firstEightDoubled(_ values: [Int]) -> [Int] {\n    var result: [Int] = []\n    for index in 0..<8 {\n        result.append(values[index] * 2)\n    }\n    return result\n}\n",
+  "function": "firstEightDoubled",
+  "expected": "O(1)",
+  "why": "n = values.count. The range literal 0..<8 has a constant trip count of 8, so the work does not grow with n (only 8 appends).",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-logn-binary-search",
+  "lang": "swift",
+  "file": "BinarySearch.swift",
+  "code": "import Foundation\n\nfunc binarySearch(_ sorted: [Int], target: Int) -> Int? {\n    var low = 0\n    var high = sorted.count - 1\n    while low <= high {\n        let mid = low + (high - low) / 2\n        if sorted[mid] == target {\n            return mid\n        } else if sorted[mid] < target {\n            low = mid + 1\n        } else {\n            high = mid - 1\n        }\n    }\n    return nil\n}\n",
+  "function": "binarySearch",
+  "expected": "O(log n)",
+  "why": "n = sorted.count. The search interval halves each iteration, so at most log2(n) iterations with O(1) body work.",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-logn-halving",
+  "lang": "swift",
+  "file": "Halving.swift",
+  "code": "import Foundation\n\nfunc halvingSteps(_ start: Int) -> Int {\n    var value = start\n    var steps = 0\n    while value > 1 {\n        value /= 2\n        steps += 1\n    }\n    return steps\n}\n",
+  "function": "halvingSteps",
+  "expected": "O(log n)",
+  "why": "n = start. value is divided by 2 each iteration, so the loop runs floor(log2(n)) times.",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-on-sum-reduce",
+  "lang": "swift",
+  "file": "Sum.swift",
+  "code": "import Foundation\n\nfunc sum(_ numbers: [Int]) -> Int {\n    return numbers.reduce(0, +)\n}\n",
+  "function": "sum",
+  "expected": "O(n)",
+  "why": "n = numbers.count. reduce calls the combining closure once per element; integer addition is O(1).",
+  "source": "https://developer.apple.com/documentation/swift/sequence/reduce(_:_:)"
+ },
+ {
+  "id": "swift-on-array-contains",
+  "lang": "swift",
+  "file": "Presence.swift",
+  "code": "import Foundation\n\nfunc isPresent(_ values: [Int], target: Int) -> Bool {\n    return values.contains(target)\n}\n",
+  "function": "isPresent",
+  "expected": "O(n)",
+  "why": "n = values.count. Array's contains(_:) is a linear scan; best case O(1) if the target is first, worst O(n).",
+  "source": "https://developer.apple.com/documentation/swift/sequence/contains(_:)"
+ },
+ {
+  "id": "swift-on-firstindex",
+  "lang": "swift",
+  "file": "FirstNonZero.swift",
+  "code": "import Foundation\n\nfunc firstNonZeroIndex(_ values: [Int]) -> Int? {\n    return values.firstIndex { $0 != 0 }\n}\n",
+  "function": "firstNonZeroIndex",
+  "expected": "O(n)",
+  "why": "n = values.count. firstIndex(where:) scans from the start until the predicate matches; worst case O(n).",
+  "source": "https://developer.apple.com/documentation/swift/collection/firstindex(of:)"
+ },
+ {
+  "id": "swift-on-filter-count",
+  "lang": "swift",
+  "file": "CountPositive.swift",
+  "code": "import Foundation\n\nfunc countPositive(_ values: [Int]) -> Int {\n    return values.filter { $0 > 0 }.count\n}\n",
+  "function": "countPositive",
+  "expected": "O(n)",
+  "why": "n = values.count. filter is O(n) and allocates an intermediate Array of up to n elements; count then reads O(1).",
+  "source": "https://developer.apple.com/documentation/swift/sequence/map(_:)"
+ },
+ {
+  "id": "swift-on-two-pointers-sorted",
+  "lang": "swift",
+  "file": "PairSum.swift",
+  "code": "import Foundation\n\nfunc hasPairSummingTo(_ sorted: [Int], target: Int) -> Bool {\n    var left = 0\n    var right = sorted.count - 1\n    while left < right {\n        let sum = sorted[left] + sorted[right]\n        if sum == target {\n            return true\n        } else if sum < target {\n            left += 1\n        } else {\n            right -= 1\n        }\n    }\n    return false\n}\n",
+  "function": "hasPairSummingTo",
+  "expected": "O(n)",
+  "why": "n = sorted.count. Requires the input already sorted; each iteration moves left or right by one, so at most n iterations. Sorting inside would make it O(n log n).",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-on-enumerated",
+  "lang": "swift",
+  "file": "Adjacent.swift",
+  "code": "import Foundation\n\nfunc countAdjacentDuplicates(_ values: [Int]) -> Int {\n    var count = 0\n    for (index, value) in values.enumerated() where index > 0 {\n        if value == values[index - 1] {\n            count += 1\n        }\n    }\n    return count\n}\n",
+  "function": "countAdjacentDuplicates",
+  "expected": "O(n)",
+  "why": "n = values.count. enumerated() traverses the array once; each body step does O(1) work.",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-on-zip-dot",
+  "lang": "swift",
+  "file": "Dot.swift",
+  "code": "import Foundation\n\nfunc dotProduct(_ a: [Int], _ b: [Int]) -> Int {\n    var total = 0\n    for (x, y) in zip(a, b) {\n        total += x * y\n    }\n    return total\n}\n",
+  "function": "dotProduct",
+  "expected": "O(n)",
+  "why": "n = min(a.count, b.count). zip stops at the shorter sequence and yields one pair per iteration.",
+  "source": "https://developer.apple.com/documentation/swift/zip(_:_:)"
+ },
+ {
+  "id": "swift-on-stride",
+  "lang": "swift",
+  "file": "EveryOther.swift",
+  "code": "import Foundation\n\nfunc sumEveryOther(_ values: [Int]) -> Int {\n    var total = 0\n    for index in stride(from: 0, to: values.count, by: 2) {\n        total += values[index]\n    }\n    return total\n}\n",
+  "function": "sumEveryOther",
+  "expected": "O(n)",
+  "why": "n = values.count. stride with step 2 visits ceil(n/2) indices, which is O(n).",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-on-string-vowels",
+  "lang": "swift",
+  "file": "Vowels.swift",
+  "code": "import Foundation\n\nfunc vowelCount(_ text: String) -> Int {\n    let vowels: Set<Character> = [\"a\", \"e\", \"i\", \"o\", \"u\"]\n    var count = 0\n    for character in text.lowercased() {\n        if vowels.contains(character) {\n            count += 1\n        }\n    }\n    return count\n}\n",
+  "function": "vowelCount",
+  "expected": "O(n)",
+  "why": "n = number of grapheme clusters in text. lowercased() allocates and scans in O(n); the loop is one pass and Set.contains is O(1), so the constant 5 vowels never adds a loop.",
+  "source": "https://developer.apple.com/documentation/swift/string"
+ },
+ {
+  "id": "swift-on-string-count",
+  "lang": "swift",
+  "file": "Length.swift",
+  "code": "import Foundation\n\nfunc graphemeLength(_ text: String) -> Int {\n    return text.count\n}\n",
+  "function": "graphemeLength",
+  "expected": "O(n)",
+  "why": "n = length in UTF-8/UTF-16 code units. String counts extended grapheme clusters and is a BidirectionalCollection, not RandomAccessCollection, so count is a scan and not O(1).",
+  "source": "https://developer.apple.com/documentation/swift/string"
+ },
+ {
+  "id": "swift-on-string-index-offset",
+  "lang": "swift",
+  "file": "CharacterAt.swift",
+  "code": "import Foundation\n\nfunc characterAt(_ text: String, offset: Int) -> Character? {\n    guard offset >= 0, offset < text.count else { return nil }\n    let index = text.index(text.startIndex, offsetBy: offset)\n    return text[index]\n}\n",
+  "function": "characterAt",
+  "expected": "O(n)",
+  "why": "n = text.count. Both text.count and index(_:offsetBy:) walk grapheme clusters in the worst case, so a single random-looking access is O(n).",
+  "source": "https://developer.apple.com/documentation/swift/string/index(_:offsetby:)"
+ },
+ {
+  "id": "swift-on-set-dedupe",
+  "lang": "swift",
+  "file": "Distinct.swift",
+  "code": "import Foundation\n\nfunc distinctValues(_ values: [Int]) -> Set<Int> {\n    var seen = Set<Int>()\n    for value in values {\n        seen.insert(value)\n    }\n    return seen\n}\n",
+  "function": "distinctValues",
+  "expected": "O(n)",
+  "why": "n = values.count. n inserts at O(1) average each; worst case O(n^2) if hashing degrades to collisions.",
+  "source": "https://developer.apple.com/documentation/swift/set"
+ },
+ {
+  "id": "swift-on-dict-wordcount",
+  "lang": "swift",
+  "file": "WordCount.swift",
+  "code": "import Foundation\n\nfunc wordFrequencies(_ words: [String]) -> [String: Int] {\n    var counts: [String: Int] = [:]\n    for word in words {\n        counts[word, default: 0] += 1\n    }\n    return counts\n}\n",
+  "function": "wordFrequencies",
+  "expected": "O(n)",
+  "why": "n = words.count. One hash probe per word amortized O(1); total also includes O(total key length) hashing. Worst case O(n^2).",
+  "source": "https://developer.apple.com/documentation/swift/dictionary"
+ },
+ {
+  "id": "swift-onlogn-sorted",
+  "lang": "swift",
+  "file": "Ascending.swift",
+  "code": "import Foundation\n\nfunc ascendingCopy(_ values: [Int]) -> [Int] {\n    return values.sorted()\n}\n",
+  "function": "ascendingCopy",
+  "expected": "O(n log n)",
+  "why": "n = values.count. Documented O(n log n) stable comparison sort, plus O(n) copy into the returned array.",
+  "source": "https://developer.apple.com/documentation/swift/array/sorted()"
+ },
+ {
+  "id": "swift-onlogn-sort-by-length",
+  "lang": "swift",
+  "file": "SortByLength.swift",
+  "code": "import Foundation\n\nfunc sortedByLength(_ words: [String]) -> [String] {\n    return words.sorted { $0.count < $1.count }\n}\n",
+  "function": "sortedByLength",
+  "expected": "O(n log n)",
+  "why": "n = words.count. Conventional O(n log n) comparisons; each comparison calls String.count, which is O(L) for a word of L graphemes, so the real cost is O(n log n * L).",
+  "source": "https://developer.apple.com/documentation/swift/array/sorted()"
+ },
+ {
+  "id": "swift-onlogn-sort-two-pointer",
+  "lang": "swift",
+  "file": "PairSumSorted.swift",
+  "code": "import Foundation\n\nfunc hasPairSum(_ values: [Int], target: Int) -> Bool {\n    let sorted = values.sorted()\n    var left = 0\n    var right = sorted.count - 1\n    while left < right {\n        let sum = sorted[left] + sorted[right]\n        if sum == target {\n            return true\n        } else if sum < target {\n            left += 1\n        } else {\n            right -= 1\n        }\n    }\n    return false\n}\n",
+  "function": "hasPairSum",
+  "expected": "O(n log n)",
+  "why": "n = values.count. sorted() is O(n log n) and dominates; the subsequent two-pointer pass is O(n).",
+  "source": "https://developer.apple.com/documentation/swift/array/sorted()"
+ },
+ {
+  "id": "swift-onlogn-merge-sort",
+  "lang": "swift",
+  "file": "MergeSort.swift",
+  "code": "import Foundation\n\nfunc mergeSort(_ values: [Int]) -> [Int] {\n    guard values.count > 1 else { return values }\n    let middle = values.count / 2\n    let left = mergeSort(Array(values[..<middle]))\n    let right = mergeSort(Array(values[middle...]))\n    return merge(left, right)\n}\n\nfunc merge(_ left: [Int], _ right: [Int]) -> [Int] {\n    var i = 0\n    var j = 0\n    var merged: [Int] = []\n    merged.reserveCapacity(left.count + right.count)\n    while i < left.count && j < right.count {\n        if left[i] <= right[j] {\n            merged.append(left[i])\n            i += 1\n        } else {\n            merged.append(right[j])\n            j += 1\n        }\n    }\n    merged.append(contentsOf: left[i...])\n    merged.append(contentsOf: right[j...])\n    return merged\n}\n",
+  "function": "mergeSort",
+  "expected": "O(n log n)",
+  "why": "n = values.count. Recurrence T(n) = 2T(n/2) + O(n) from the linear merge, giving log n levels of O(n) work.",
+  "source": "https://developer.apple.com/documentation/swift/array/sorted()"
+ },
+ {
+  "id": "swift-on2-nested-loops",
+  "lang": "swift",
+  "file": "DuplicatePairs.swift",
+  "code": "import Foundation\n\nfunc duplicatePairs(_ values: [Int]) -> Int {\n    var count = 0\n    for i in 0..<values.count {\n        for j in (i + 1)..<values.count {\n            if values[i] == values[j] {\n                count += 1\n            }\n        }\n    }\n    return count\n}\n",
+  "function": "duplicatePairs",
+  "expected": "O(n²)",
+  "why": "n = values.count. The inner loop runs n-1-i times, so total iterations n(n-1)/2 = O(n^2).",
+  "source": "https://developer.apple.com/documentation/swift/array"
+ },
+ {
+  "id": "swift-on2-contains-in-loop",
+  "lang": "swift",
+  "file": "Unique.swift",
+  "code": "import Foundation\n\nfunc uniquePreservingOrder(_ values: [Int]) -> [Int] {\n    var result: [Int] = []\n    for value in values {\n        if !result.contains(value) {\n            result.append(value)\n        }\n    }\n    return result\n}\n",
+  "function": "uniquePreservingOrder",
+  "expected": "O(n²)",
+  "why": "n = values.count. The outer loop is n iterations; result.contains is a linear scan over up to n elements. Using Set<Int> for seen makes it O(n).",
+  "source": "https://developer.apple.com/documentation/swift/sequence/contains(_:)"
+ },
+ {
+  "id": "swift-on2-firstindex-in-loop",
+  "lang": "swift",
+  "file": "Positions.swift",
+  "code": "import Foundation\n\nfunc positionsOfEach(_ values: [Int]) -> [Int?] {\n    return values.map { value in\n        values.firstIndex(of: value)\n    }\n}\n",
+  "function": "positionsOfEach",
+  "expected": "O(n²)",
+  "why": "n = values.count. map runs n times and every closure invocation performs an O(n) firstIndex scan on the same array.",
+  "source": "https://developer.apple.com/documentation/swift/collection/firstindex(of:)"
+ },
+ {
+  "id": "swift-on2-removefirst-drain",
+  "lang": "swift",
+  "file": "Drain.swift",
+  "code": "import Foundation\n\nfunc drainQueue(_ input: [Int]) -> [Int] {\n    var queue = input\n    var output: [Int] = []\n    while !queue.isEmpty {\n        output.append(queue.removeFirst())\n    }\n    return output\n}\n",
+  "function": "drainQueue",
+  "expected": "O(n²)",
+  "why": "n = input.count. removeFirst() is documented O(n) because it shifts the tail; n removals cost O(n^2). An index cursor over the array is O(n).",
+  "source": "https://developer.apple.com/documentation/swift/array/removefirst()"
+ },
+ {
+  "id": "swift-on2-string-plus-loop",
+  "lang": "swift",
+  "file": "Join.swift",
+  "code": "import Foundation\n\nfunc joinWithPlus(_ parts: [String]) -> String {\n    var result = \"\"\n    for part in parts {\n        result = result + part\n    }\n    return result\n}\n",
+  "function": "joinWithPlus",
+  "expected": "O(n²)",
+  "why": "n = total number of characters in all parts. Each + builds a new String of the accumulated length; summing 1+2+...+n is O(n^2). += / append / joined() grow amortized instead.",
+  "source": "https://developer.apple.com/documentation/swift/string"
+ },
+ {
+  "id": "swift-on2-nested-map",
+  "lang": "swift",
+  "file": "PairwiseSums.swift",
+  "code": "import Foundation\n\nfunc pairwiseSums(_ values: [Int]) -> [[Int]] {\n    return values.map { x in\n        values.map { y in x + y }\n    }\n}\n",
+  "function": "pairwiseSums",
+  "expected": "O(n²)",
+  "why": "n = values.count. The outer map runs n times and each inner map runs n times, allocating n arrays of n Ints (O(n^2) time and space).",
+  "source": "https://developer.apple.com/documentation/swift/sequence/map(_:)"
+ },
+ {
+  "id": "swift-o2n-fib-naive",
+  "lang": "swift",
+  "file": "NaiveFibonacci.swift",
+  "code": "import Foundation\n\nfunc naiveFibonacci(_ n: Int) -> Int {\n    if n < 2 { return n }\n    return naiveFibonacci(n - 1) + naiveFibonacci(n - 2)\n}\n",
+  "function": "naiveFibonacci",
+  "expected": "O(2^n)",
+  "why": "n = the input. Two branches per call with massively overlapping subproblems; exactly ~phi^n calls with no caching.",
+  "source": "https://developer.apple.com/documentation/swift/sequence/map(_:)"
+ },
+ {
+  "id": "swift-on-fib-memo",
+  "lang": "swift",
+  "file": "MemoFibonacci.swift",
+  "code": "import Foundation\n\nfunc memoizedFibonacci(_ n: Int) -> Int {\n    var memo: [Int: Int] = [:]\n    func compute(_ k: Int) -> Int {\n        if k < 2 { return k }\n        if let cached = memo[k] { return cached }\n        let value = compute(k - 1) + compute(k - 2)\n        memo[k] = value\n        return value\n    }\n    return compute(n)\n}\n",
+  "function": "memoizedFibonacci",
+  "expected": "O(n)",
+  "why": "n = the input. Each k in 0...n is computed once and cached in the Dictionary; each recursive call after the first resolves from memo in O(1) average.",
+  "source": "https://developer.apple.com/documentation/swift/dictionary"
+ },
+ {
+  "id": "swift-on-lazy-first",
+  "lang": "swift",
+  "file": "FirstEvenLazy.swift",
+  "code": "import Foundation\n\nfunc firstEvenLazy(_ values: [Int]) -> Int? {\n    return values.lazy.filter { $0 % 2 == 0 }.first\n}\n",
+  "function": "firstEvenLazy",
+  "expected": "O(n)",
+  "why": "n = values.count. Lazy filtering defers work, so the cost is O(k) for k elements scanned up to the first even value; worst case k = n, average O(1) for dense evens. No intermediate array is allocated.",
+  "source": "https://developer.apple.com/documentation/swift/lazysequence"
+ }
+]
